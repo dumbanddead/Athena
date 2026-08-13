@@ -1,0 +1,627 @@
+"""
+Athena — Flask dashboard
+Flask application: dashboard UI, agent ingest API, scanning, and reporting.
+"""
+
+from flask import (
+    Flask, render_template, jsonify, request, Response,
+    stream_with_context, session, redirect, url_for, send_from_directory,
+)
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import hmac
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
+from functools import wraps
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import db
+import risk_scorer
+import policy_engine
+import report
+from agents.agent_auth import verify_token, payload_body_hash
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+def _cfg():
+    demo = os.environ.get("DEMO_MODE", "").lower() in ("1", "true", "yes")
+    auth_off = os.environ.get("AUTH_DISABLED", "").lower() in ("1", "true", "yes")
+    cfg = {
+        "demo": demo, "auth_disabled": auth_off,
+        "dash_user": os.environ.get("DASH_USER"),
+        "dash_pass": os.environ.get("DASH_PASS"),
+        "secret":    os.environ.get("DASHBOARD_SECRET"),
+        "hmac_key":  os.environ.get("SECRET_KEY"),
+        "host":      os.environ.get("ATHENA_HOST", "127.0.0.1"),
+        "port":      int(os.environ.get("ATHENA_PORT", "5050")),
+    }
+    if demo:
+        cfg["dash_user"] = cfg["dash_user"] or "admin"
+        cfg["dash_pass"] = cfg["dash_pass"] or "admin"
+        cfg["secret"]    = cfg["secret"]    or "demo-athena-secret"
+        cfg["hmac_key"]  = cfg["hmac_key"]  or "demo-hmac-key"
+        os.environ["SECRET_KEY"] = cfg["hmac_key"]
+        logger.warning("DEMO_MODE — default credentials (admin/admin)")
+    else:
+        missing = [n for n, v in [
+            ("DASH_USER", cfg["dash_user"]), ("DASH_PASS", cfg["dash_pass"]),
+            ("DASHBOARD_SECRET", cfg["secret"]), ("SECRET_KEY", cfg["hmac_key"]),
+        ] if not v]
+        if missing:
+            raise RuntimeError(f"Missing env vars: {', '.join(missing)}")
+        os.environ["SECRET_KEY"] = cfg["hmac_key"]
+    return cfg
+
+
+CFG = _cfg()
+DEMO_MODE    = CFG["demo"]
+AUTH_DISABLED= CFG["auth_disabled"]
+DASH_USER    = CFG["dash_user"]
+DASH_PASS    = CFG["dash_pass"]
+BIND_HOST    = CFG["host"]
+BIND_PORT    = CFG["port"]
+
+app = Flask(__name__, static_folder="frontend/dist", static_url_path="/assets")
+app.secret_key = CFG["secret"]
+
+SPA_DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
+
+
+def spa_available():
+    return os.path.isfile(os.path.join(SPA_DIST, "index.html"))
+
+
+# ── Auth helpers ──────────────────────────────────────────────────────────────
+
+def logged_in():
+    if AUTH_DISABLED:
+        session.setdefault("logged_in", True)
+        session.setdefault("user", DASH_USER or "admin")
+        return True
+    return bool(session.get("logged_in"))
+
+
+def _cred_eq(a, b):
+    return hmac.compare_digest((a or "").encode(), (b or "").encode())
+
+
+def api_login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not logged_in():
+            return jsonify({"error": "authentication required"}), 401
+        return f(*args, **kwargs)
+    return wrapper
+
+
+_login_attempts = defaultdict(list)
+
+def _rate_limit(ip):
+    now = time.time()
+    _login_attempts[ip] = [t for t in _login_attempts[ip] if now - t < 60]
+    if len(_login_attempts[ip]) >= 10:
+        return False
+    _login_attempts[ip].append(now)
+    return True
+
+
+# ── Before request ────────────────────────────────────────────────────────────
+
+@app.before_request
+def require_login():
+    exempt = {"spa_index", "api_auth_login", "api_auth_me", "api_auth_logout",
+              "health", "ingest", "product_status", "static", "spa_assets"}
+    if request.endpoint in exempt or (request.endpoint or "").startswith("static"):
+        return
+    # SPA routes served as index.html — let React auth-gate
+    if request.path.startswith("/assets/"):
+        return
+    if not logged_in():
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "authentication required"}), 401
+        return redirect(url_for("spa_index"))
+
+
+# ── SPA serving ───────────────────────────────────────────────────────────────
+
+@app.route("/")
+@app.route("/products")
+@app.route("/findings")
+@app.route("/dependencies")
+@app.route("/policies")
+@app.route("/action-log")
+@app.route("/login")
+def spa_index():
+    if spa_available():
+        return send_from_directory(SPA_DIST, "index.html")
+    return render_template("login.html", error=None, notice=None, demo_mode=DEMO_MODE)
+
+
+@app.route("/assets/<path:filename>")
+def spa_assets(filename):
+    return send_from_directory(os.path.join(SPA_DIST, "assets"), filename)
+
+
+# ── Auth routes ───────────────────────────────────────────────────────────────
+
+@app.route("/api/auth/login", methods=["POST"])
+def api_auth_login():
+    if AUTH_DISABLED:
+        session["logged_in"] = True
+        session["user"] = DASH_USER or "admin"
+        return jsonify({"ok": True, "user": session["user"], "demo_mode": DEMO_MODE})
+    ip = request.remote_addr or "unknown"
+    if not _rate_limit(ip):
+        return jsonify({"error": "Too many attempts. Try again shortly."}), 429
+    body = request.get_json(silent=True) or {}
+    u, p = body.get("username", ""), body.get("password", "")
+    if _cred_eq(u, DASH_USER) and _cred_eq(p, DASH_PASS):
+        session["logged_in"] = True
+        session["user"] = u
+        return jsonify({"ok": True, "user": u, "demo_mode": DEMO_MODE})
+    return jsonify({"error": "Invalid credentials"}), 401
+
+
+@app.route("/api/auth/me")
+def api_auth_me():
+    if not logged_in():
+        return jsonify({"logged_in": False, "demo_mode": DEMO_MODE}), 401
+    return jsonify({"logged_in": True, "user": session.get("user"), "demo_mode": DEMO_MODE})
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def api_auth_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "ok": True, "service": "athena",
+        "auth_disabled": AUTH_DISABLED, "demo_mode": DEMO_MODE,
+        "spa": spa_available(),
+        "time": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+# ── Products ──────────────────────────────────────────────────────────────────
+
+@app.route("/api/products")
+@api_login_required
+def get_products():
+    return jsonify({"items": db.get_all_products()})
+
+
+@app.route("/api/products", methods=["POST"])
+@api_login_required
+def add_product():
+    body = request.get_json(silent=True) or {}
+    pid  = (body.get("product_id") or "").strip().lower().replace(" ", "-")
+    name = (body.get("name") or "").strip()
+    if not pid or not name:
+        return jsonify({"error": "product_id and name are required"}), 400
+    import re
+    if not re.match(r'^[a-z0-9][a-z0-9\-]{0,48}[a-z0-9]$', pid):
+        return jsonify({"error": "product_id must be lowercase alphanumeric with hyphens"}), 400
+    if db.get_product(pid):
+        return jsonify({"error": "Product already exists"}), 409
+    db.upsert_product(
+        product_id=pid, name=name,
+        repo_url=body.get("repo_url"),
+        language=body.get("language", "python"),
+        team=body.get("team"),
+        environment=body.get("environment", "prod"),
+    )
+    return jsonify({"success": True, "product": db.get_product(pid)}), 201
+
+
+@app.route("/api/products/<product_id>", methods=["DELETE"])
+@api_login_required
+def remove_product(product_id):
+    if not db.get_product(product_id):
+        return jsonify({"error": "Product not found"}), 404
+    db.delete_product(product_id)
+    return jsonify({"success": True})
+
+
+@app.route("/api/products/<product_id>/quarantine", methods=["POST"])
+@api_login_required
+def quarantine_product(product_id):
+    p = db.get_product(product_id)
+    if not p:
+        return jsonify({"error": "Product not found"}), 404
+    db.set_product_quarantined(product_id, True)
+    db.log_action(product_id, "quarantine_product", "Manual quarantine by operator", triggered_by="operator")
+    _broadcast({"type": "product_update", "product_id": product_id})
+    return jsonify({"success": True})
+
+
+@app.route("/api/products/<product_id>/unquarantine", methods=["POST"])
+@api_login_required
+def unquarantine_product(product_id):
+    p = db.get_product(product_id)
+    if not p:
+        return jsonify({"error": "Product not found"}), 404
+    db.set_product_quarantined(product_id, False)
+    db.set_deploy_blocked(product_id, False)
+    db.log_action(product_id, "unquarantine_product", "Manual unquarantine by operator", triggered_by="operator")
+    _broadcast({"type": "product_update", "product_id": product_id})
+    return jsonify({"success": True})
+
+
+@app.route("/api/products/<product_id>/status")
+def product_status(product_id):
+    """Public endpoint agents poll before deploying."""
+    p = db.get_product(product_id)
+    if not p:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify({
+        "product_id":     product_id,
+        "quarantined":    bool(p["quarantined"]),
+        "deploy_blocked": bool(p["deploy_blocked"]),
+        "risk_score":     p["risk_score"],
+    })
+
+
+# ── Findings ──────────────────────────────────────────────────────────────────
+
+@app.route("/api/findings")
+@api_login_required
+def get_findings():
+    pid      = request.args.get("product_id")
+    source   = request.args.get("source")
+    severity = request.args.get("severity")
+    resolved = request.args.get("resolved", "false").lower() == "true"
+    return jsonify(db.get_findings(product_id=pid, source=source,
+                                   severity=severity, resolved=resolved))
+
+
+@app.route("/api/findings/<int:finding_id>/resolve", methods=["POST"])
+@api_login_required
+def resolve_finding(finding_id):
+    db.resolve_finding(finding_id)
+    return jsonify({"success": True})
+
+
+# ── Ingest (HMAC-authenticated agent endpoint) ────────────────────────────────
+
+@app.route("/api/ingest", methods=["POST"])
+def ingest():
+    body = request.get_json(silent=True) or {}
+    product_id  = (body.get("product_id") or "").strip()
+    agent_type  = (body.get("agent_type") or "").strip()
+    token       = body.get("token", "")
+    timestamp   = body.get("timestamp", "")
+    bh          = body.get("body_hash", "")
+
+    if not product_id or not agent_type:
+        return jsonify({"error": "product_id and agent_type required"}), 400
+
+    if not AUTH_DISABLED:
+        if not verify_token(product_id, token, timestamp, bh):
+            return jsonify({"error": "invalid or expired HMAC token"}), 401
+
+    if not db.get_product(product_id):
+        # Auto-register demo products
+        if DEMO_MODE and product_id in ("api-gateway","web-frontend","auth-service","billing-api"):
+            _seed_demo_products()
+        else:
+            return jsonify({"error": "Unknown product"}), 404
+
+    db.log_agent_event(product_id, agent_type, json.dumps(body))
+
+    finding_id = _process_event(product_id, agent_type, body)
+    if finding_id:
+        score = risk_scorer.compute_risk(product_id)
+        db.update_risk_score(product_id, score)
+        finding = db.get_finding(finding_id)
+        if finding:
+            policy_engine.evaluate(finding)
+        _broadcast({"type": "finding", "product_id": product_id, "risk_score": score})
+
+    return jsonify({"ok": True, "finding_id": finding_id})
+
+
+# Fallback titles when an agent omits one — specific enough to be useful in
+# a findings list on their own, unlike a bare "dependency event".
+_DEFAULT_TITLES = {
+    "dependency": "Vulnerable dependency detected",
+    "sast":       "Static analysis finding",
+    "auth":       "Authentication anomaly detected",
+    "secret":     "Potential secret exposure",
+}
+
+
+def _process_event(product_id, agent_type, body) -> int | None:
+    """Convert an ingest payload into a Finding row. Returns finding_id or None."""
+    title    = body.get("title") or _DEFAULT_TITLES.get(agent_type, f"{agent_type} finding")
+    detail   = body.get("detail", "")
+    severity = body.get("severity", "medium")
+
+    if agent_type == "dependency":
+        package = body.get("package", "")
+        version = body.get("version", "")
+        # Dedup key must stay unique even without a CVE — two different
+        # vulnerable packages both lacking a CVE would otherwise share the
+        # same ("", "", 0) key and silently collapse into one finding.
+        dedup_id = body.get("cve_id") or f"{package}:{version}"
+        if db.finding_exists(product_id, "dependency", dedup_id, package, 0):
+            return None
+        return db.add_finding(
+            product_id=product_id, source="dependency",
+            severity=severity, title=title, detail=detail,
+            cvss=body.get("cvss"), cve_id=body.get("cve_id"),
+            rule_id=dedup_id, file_path=package,
+        )
+    elif agent_type == "sast":
+        if db.finding_exists(product_id, "sast",
+                             body.get("rule_id",""), body.get("file_path",""),
+                             body.get("line_num", 0)):
+            return None
+        return db.add_finding(
+            product_id=product_id, source="sast",
+            severity=severity, title=title, detail=detail,
+            rule_id=body.get("rule_id"),
+            file_path=body.get("file_path"),
+            line_num=body.get("line_num"),
+        )
+    elif agent_type == "auth":
+        return db.add_finding(
+            product_id=product_id, source="auth",
+            severity=severity, title=title, detail=detail,
+        )
+    elif agent_type == "secret":
+        # Was the one source type with no dedup at all — every repeat scan
+        # of the same leaked file re-inserted it as a fresh finding forever.
+        pattern   = body.get("pattern_type", "secret")
+        file_path = body.get("file_path", "")
+        if db.finding_exists(product_id, "secret", pattern, file_path, 0):
+            return None
+        return db.add_finding(
+            product_id=product_id, source="secret",
+            severity="critical", title=title, detail=detail,
+            rule_id=pattern, file_path=file_path,
+        )
+    return None
+
+
+# ── Stats ─────────────────────────────────────────────────────────────────────
+
+@app.route("/api/stats")
+@api_login_required
+def get_stats():
+    return jsonify(db.get_stats())
+
+
+# ── Policies ──────────────────────────────────────────────────────────────────
+
+@app.route("/api/policies")
+@api_login_required
+def get_policies():
+    return jsonify(db.get_policies(enabled_only=False))
+
+
+@app.route("/api/policies", methods=["POST"])
+@api_login_required
+def add_policy():
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()
+    cond = body.get("condition_json") or body.get("condition")
+    acts = body.get("action_json") or body.get("actions")
+    if not name or not cond or not acts:
+        return jsonify({"error": "name, condition_json, action_json required"}), 400
+    pid = db.add_policy(
+        name,
+        json.dumps(cond) if isinstance(cond, dict) else cond,
+        json.dumps(acts) if isinstance(acts, list) else acts,
+    )
+    return jsonify({"success": True, "id": pid}), 201
+
+
+@app.route("/api/policies/<int:policy_id>", methods=["DELETE"])
+@api_login_required
+def delete_policy(policy_id):
+    db.delete_policy(policy_id)
+    return jsonify({"success": True})
+
+
+# ── Action log ────────────────────────────────────────────────────────────────
+
+@app.route("/api/action-log")
+@api_login_required
+def get_action_log():
+    pid = request.args.get("product_id")
+    return jsonify(db.get_action_log(product_id=pid))
+
+
+# ── Reports ───────────────────────────────────────────────────────────────────
+
+@app.route("/api/report")
+@api_login_required
+def api_report():
+    """Generate a report, save it to reports/, and stream it back."""
+    pid = request.args.get("product_id") or None
+    path = report.save(pid)
+    with open(path, encoding="utf-8") as fh:
+        body = fh.read()
+    inline = request.args.get("download") != "1"
+    disp = "inline" if inline else "attachment"
+    return Response(body, mimetype="text/html", headers={
+        "Content-Disposition": f'{disp}; filename="{os.path.basename(path)}"',
+        "X-Report-Path": path,
+    })
+
+
+@app.route("/api/reports")
+@api_login_required
+def api_reports_list():
+    """List previously saved reports."""
+    if not os.path.isdir(report.REPORT_DIR):
+        return jsonify([])
+    items = []
+    for name in sorted(os.listdir(report.REPORT_DIR), reverse=True):
+        if not name.endswith(".html"):
+            continue
+        full = os.path.join(report.REPORT_DIR, name)
+        items.append({
+            "name": name,
+            "size": os.path.getsize(full),
+            "created": datetime.fromtimestamp(
+                os.path.getmtime(full), timezone.utc).isoformat(),
+        })
+    return jsonify(items)
+
+
+@app.route("/api/reports/<path:name>")
+@api_login_required
+def api_report_file(name):
+    if "/" in name or "\\" in name or not name.endswith(".html"):
+        return jsonify({"error": "invalid name"}), 400
+    return send_from_directory(report.REPORT_DIR, name)
+
+
+# ── URL scanning ──────────────────────────────────────────────────────────────
+
+@app.route("/api/scan", methods=["POST"])
+@api_login_required
+def api_scan():
+    """Passively scan a URL and file the findings against a product."""
+    import web_scanner
+    body = request.get_json(silent=True) or {}
+    url  = (body.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "url is required"}), 400
+
+    try:
+        result = web_scanner.scan(url)
+    except web_scanner.ScanError as e:
+        return jsonify({"error": str(e)}), 400
+
+    pid = body.get("product_id") or result["suggested_product_id"]
+    if not db.get_product(pid):
+        db.upsert_product(
+            product_id=pid, name=body.get("name") or result["host"],
+            repo_url=result["url"], language="web",
+            environment=body.get("environment", "prod"),
+        )
+
+    added = 0
+    for f in result["findings"]:
+        if db.finding_exists(pid, "sast", f["rule_id"], result["url"], 0):
+            continue
+        fid = db.add_finding(
+            product_id=pid, source="sast", severity=f["severity"],
+            title=f["title"], detail=f["detail"],
+            rule_id=f["rule_id"], file_path=result["url"],
+        )
+        added += 1
+        # Primary-key lookup, not a re-sorted 200-row scan per finding —
+        # a 12-finding scan used to fire 12 full table queries here.
+        new_finding = db.get_finding(fid)
+        if new_finding:
+            policy_engine.evaluate(new_finding)
+
+    score = risk_scorer.compute_risk(pid)
+    db.update_risk_score(pid, score)   # also stamps last_scan
+    _broadcast({"type": "finding", "product_id": pid, "risk_score": score})
+
+    return jsonify({
+        "success": True, "product_id": pid, "url": result["url"],
+        "findings_added": added, "findings_total": len(result["findings"]),
+        "risk_score": score, "info": result["info"],
+    })
+
+
+# ── SSE live feed ─────────────────────────────────────────────────────────────
+
+_sse_clients: list = []
+_sse_lock = threading.Lock()
+
+
+def _broadcast(data: dict):
+    msg = f"data: {json.dumps(data)}\n\n"
+    with _sse_lock:
+        for q in list(_sse_clients):
+            try:
+                q.append(msg)
+            except Exception:
+                pass
+
+
+@app.route("/api/stream")
+@api_login_required
+def sse_stream():
+    q: list = []
+    with _sse_lock:
+        _sse_clients.append(q)
+
+    def generate():
+        yield "data: {\"type\":\"connected\"}\n\n"
+        try:
+            while True:
+                while q:
+                    yield q.pop(0)
+                time.sleep(0.5)
+        finally:
+            with _sse_lock:
+                if q in _sse_clients:
+                    _sse_clients.remove(q)
+
+    return Response(stream_with_context(generate()),
+                    content_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ── Background ticker (stats broadcast every 5s) ──────────────────────────────
+
+def _ticker():
+    while True:
+        time.sleep(5)
+        if not _sse_clients:   # nobody watching — skip the query entirely
+            continue
+        try:
+            stats = db.get_stats()
+            _broadcast({"type": "stats", **stats})
+        except Exception:
+            pass
+
+
+# ── Demo seed ─────────────────────────────────────────────────────────────────
+
+def _seed_demo_products():
+    demos = [
+        ("api-gateway",  "API Gateway",      "python",     "prod",    "https://github.com/demo/api-gateway"),
+        ("web-frontend", "Customer Portal",  "typescript", "prod",    "https://github.com/demo/web-frontend"),
+        ("auth-service", "Auth Service",     "python",     "prod",    "https://github.com/demo/auth-service"),
+        ("billing-api",  "Billing API",      "python",     "staging", "https://github.com/demo/billing-api"),
+    ]
+    for pid, name, lang, env, repo in demos:
+        if not db.get_product(pid):
+            db.upsert_product(pid, name, repo_url=repo, language=lang, environment=env)
+
+
+# ── Startup ───────────────────────────────────────────────────────────────────
+
+db.init_db()
+policy_engine.seed_default_policies()
+if DEMO_MODE:
+    _seed_demo_products()
+
+threading.Thread(target=_ticker, daemon=True).start()
+
+if __name__ == "__main__":
+    logger.info("Athena starting on http://%s:%s", BIND_HOST, BIND_PORT)
+    app.run(host=BIND_HOST, port=BIND_PORT, threaded=True, debug=False)

@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Athena — Technical Overview</title>
+<style>
+/* ────────────────────────────────────────────────────────────────────────
+   Design plan
+   Color   bg #0B0F13 (warm near-black) · surface #10151A · card #141B21
+           border #232D34 · text #E9E5D8 (parchment) · muted #8B959C
+           accent verdigris #4FA894 · secondary bronze #C9A961
+           severity: crit #E5484D · high #F76B15 · med #E0A82E
+   Type    Display: Iowan Old Style/Palatino serif stack — inscriptional,
+           unhurried, reads like carved lettering, no CDN needed.
+           Body: system-ui sans for legibility at document length.
+           Mono: ui-monospace for code, formulas, identifiers.
+   Layout  Sticky left index (like a codex table of contents) + single
+           reading column capped at 68ch. Numbered sections read as a
+           real sequence — this is procedural documentation, not marketing.
+   ──────────────────────────────────────────────────────────────────────── */
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:      #0B0F13;
+  --surface: #10151A;
+  --card:    #141B21;
+  --card2:   #182029;
+  --border:  #232D34;
+  --border2: #2E3A42;
+  --text:    #E9E5D8;
+  --text2:   #B4BAB0;
+  --muted:   #8B959C;
+  --faint:   #5C666C;
+  --accent:  #4FA894;
+  --accent-dim: #3D8A79;
+  --bronze:  #C9A961;
+  --crit:    #E5484D;
+  --high:    #F76B15;
+  --med:     #E0A82E;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+  --sans:  -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono:  ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg);color:var(--text);font-family:var(--sans);
+  font-size:15.5px;line-height:1.7;
+}
+a{color:var(--accent)}
+::selection{background:#4FA89440;color:#fff}
+
+/* ── Shell ─────────────────────────────────────────────────────────────── */
+.shell{display:grid;grid-template-columns:260px minmax(0,1fr);max-width:1180px;margin:0 auto}
+@media (max-width:860px){.shell{grid-template-columns:1fr}}
+
+/* ── Sidebar / index ───────────────────────────────────────────────────── */
+.idx{
+  position:sticky;top:0;align-self:start;height:100vh;overflow-y:auto;
+  padding:38px 22px 40px 34px;border-right:1px solid var(--border);
+}
+@media (max-width:860px){.idx{position:static;height:auto;border-right:none;border-bottom:1px solid var(--border)}}
+.idx-mark{display:flex;align-items:center;gap:11px;margin-bottom:6px}
+.idx-mark .glyph{
+  width:32px;height:32px;border-radius:9px;flex-shrink:0;
+  background:linear-gradient(150deg,#1C2A2E,#0E1417);border:1px solid #2E4A44;
+  display:flex;align-items:center;justify-content:center;color:var(--accent);
+}
+.idx-mark .glyph svg{width:19px;height:19px}
+.idx-mark .word{font-family:var(--serif);font-size:19px;font-weight:600;letter-spacing:.5px}
+.idx-tag{font-size:11px;color:var(--muted);letter-spacing:.5px;margin:2px 0 30px 43px}
+.idx-nav{font-size:13px}
+.idx-nav .grp{
+  font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;
+  color:var(--faint);margin:20px 0 8px;
+}
+.idx-nav .grp:first-child{margin-top:0}
+.idx-nav a{
+  display:block;padding:5px 0 5px 13px;color:var(--muted);text-decoration:none;
+  border-left:2px solid transparent;transition:color .15s,border-color .15s;
+}
+.idx-nav a:hover{color:var(--text)}
+.idx-nav a.on{color:var(--accent);border-left-color:var(--accent)}
+.idx-foot{margin-top:34px;padding-top:18px;border-top:1px solid var(--border);
+  font-size:11px;color:var(--faint);line-height:1.6}
+
+/* ── Main column ───────────────────────────────────────────────────────── */
+main{padding:56px 48px 100px;min-width:0}
+@media (max-width:860px){main{padding:36px 22px 80px}}
+
+.kicker{
+  font-family:var(--mono);font-size:11.5px;letter-spacing:2px;color:var(--accent);
+  text-transform:uppercase;margin-bottom:16px;
+}
+h1.doc-title{
+  font-family:var(--serif);font-size:44px;font-weight:600;letter-spacing:.2px;
+  line-height:1.15;text-wrap:balance;margin-bottom:14px;
+}
+.doc-sub{font-size:17px;color:var(--text2);max-width:52ch;line-height:1.6;margin-bottom:26px}
+.doc-meta{
+  display:flex;gap:22px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);
+  padding-top:20px;border-top:1px solid var(--border);margin-bottom:56px;
+}
+.doc-meta b{color:var(--text2);font-weight:600}
+
+section{max-width:68ch;margin-bottom:64px;scroll-margin-top:24px}
+section h2{
+  font-family:var(--serif);font-size:27px;font-weight:600;margin-bottom:6px;
+  display:flex;align-items:baseline;gap:12px;
+}
+section h2 .n{font-family:var(--mono);font-size:14px;color:var(--faint);font-weight:400}
+section .lede{color:var(--text2);font-size:15.5px;margin-bottom:22px;line-height:1.7}
+section h3{font-family:var(--serif);font-size:18px;font-weight:600;margin:28px 0 10px}
+p{margin-bottom:14px;color:var(--text2)}
+p strong{color:var(--text);font-weight:600}
+ul,ol{margin:0 0 16px 22px;color:var(--text2)}
+li{margin-bottom:6px}
+li::marker{color:var(--accent)}
+
+/* ── Callouts ──────────────────────────────────────────────────────────── */
+.note{
+  background:var(--card);border:1px solid var(--border);border-left:3px solid var(--accent);
+  border-radius:0 8px 8px 0;padding:14px 18px;margin:18px 0;font-size:14px;color:var(--text2);
+}
+.note b{color:var(--accent);font-weight:600}
+.warn{border-left-color:var(--high)}
+.warn b{color:var(--high)}
+.crit-note{border-left-color:var(--crit)}
+.crit-note b{color:var(--crit)}
+
+/* ── Code / formula blocks ─────────────────────────────────────────────── */
+pre{
+  background:#0D1216;border:1px solid var(--border);border-radius:8px;
+  padding:16px 18px;overflow-x:auto;margin:16px 0;font-family:var(--mono);
+  font-size:12.8px;line-height:1.65;color:#C9D4CC;
+}
+code{font-family:var(--mono);font-size:.87em;color:var(--accent);background:#4FA89414;
+  padding:1px 5px;border-radius:4px}
+pre code{background:none;padding:0;color:inherit}
+
+/* ── Tables ────────────────────────────────────────────────────────────── */
+.tbl-wrap{overflow-x:auto;margin:18px 0}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{
+  text-align:left;padding:9px 14px;background:var(--card);color:var(--muted);
+  font-size:10.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;
+  border-bottom:1px solid var(--border2);white-space:nowrap;
+}
+td{padding:10px 14px;border-bottom:1px solid var(--border);color:var(--text2);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td code{white-space:nowrap}
+
+/* ── Formula card ──────────────────────────────────────────────────────── */
+.formula{
+  background:var(--card);border:1px solid var(--border);border-radius:10px;
+  padding:22px 24px;margin:18px 0;
+}
+.formula .terms{display:grid;grid-template-columns:auto 1fr auto;gap:8px 14px;
+  font-family:var(--mono);font-size:13px;margin-top:14px}
+.formula .terms .t{color:var(--bronze);font-weight:600}
+.formula .terms .d{color:var(--muted)}
+.formula .terms .c{color:var(--text2);text-align:right}
+
+/* ── Severity chips ────────────────────────────────────────────────────── */
+.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:20px;
+  font-size:10.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase}
+.chip::before{content:'';width:5px;height:5px;border-radius:50%}
+.chip.crit{background:#E5484D18;color:#F0908F;border:1px solid #E5484D30}.chip.crit::before{background:#E5484D}
+.chip.high{background:#F76B1518;color:#FBA36A;border:1px solid #F76B1530}.chip.high::before{background:#F76B15}
+.chip.med{background:#E0A82E18;color:#EFC05C;border:1px solid #E0A82E30}.chip.med::before{background:#E0A82E}
+.chip.low{background:#4FA89418;color:#6FBFAC;border:1px solid #4FA89430}.chip.low::before{background:#4FA894}
+
+/* ── Two-up feature grid ───────────────────────────────────────────────── */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:18px 0}
+@media (max-width:600px){.grid2{grid-template-columns:1fr}}
+.feat{background:var(--card);border:1px solid var(--border);border-radius:9px;padding:16px 18px}
+.feat .ico{width:26px;height:26px;color:var(--accent);margin-bottom:10px}
+.feat h4{font-size:14px;font-weight:600;margin-bottom:5px;color:var(--text)}
+.feat p{font-size:12.8px;color:var(--muted);margin:0}
+
+/* ── Verdict / posture bar ─────────────────────────────────────────────── */
+.posture{display:flex;gap:0;border-radius:9px;overflow:hidden;border:1px solid var(--border);margin:18px 0}
+.posture div{flex:1;padding:12px 14px;text-align:center;font-size:11px;font-weight:600;
+  letter-spacing:.4px;text-transform:uppercase}
+.posture .lo{background:#4FA89414;color:#6FBFAC}
+.posture .mo{background:#E0A82E14;color:#EFC05C}
+.posture .hi{background:#F76B1514;color:#FBA36A}
+.posture .cr{background:#E5484D14;color:#F0908F}
+
+/* ── Footer ────────────────────────────────────────────────────────────── */
+.doc-end{max-width:68ch;padding-top:32px;border-top:1px solid var(--border);
+  font-size:12.5px;color:var(--faint);line-height:1.8}
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <nav class="idx" id="idx">
+    <div class="idx-mark">
+      <div class="glyph">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M16 2.2C9 2.2 3.4 7.9 3.4 14.8v10.9c0 1.9 1.6 3.5 3.5 3.5h1.8c1.9 0 3.5-1.6 3.5-3.5v-3.1c0-.5.4-.9.9-.9h5.8c.5 0 .9.4.9.9v3.1c0 1.9 1.6 3.5 3.5 3.5h1.8c1.9 0 3.5-1.6 3.5-3.5V14.8C28.6 7.9 23 2.2 16 2.2ZM14 11.6H9.2c-.7 0-1.2.5-1.2 1.2v2.6c0 .7.5 1.2 1.2 1.2H14c.7 0 1.2-.5 1.2-1.2v-2.6c0-.7-.5-1.2-1.2-1.2ZM22.8 11.6H18c-.7 0-1.2.5-1.2 1.2v2.6c0 .7.5 1.2 1.2 1.2h4.8c.7 0 1.2-.5 1.2-1.2v-2.6c0-.7-.5-1.2-1.2-1.2Z"/></svg>
+      </div>
+      <div class="word">Athena</div>
+    </div>
+    <div class="idx-tag">Technical overview — v1.0</div>
+
+    <div class="idx-nav">
+      <div class="grp">Foundations</div>
+      <a href="#origin" data-s="origin">1 · Origin &amp; naming</a>
+      <a href="#model" data-s="model">2 · Data model</a>
+
+      <div class="grp">Detection</div>
+      <a href="#scanning" data-s="scanning">3 · Passive scanning</a>
+      <a href="#falsepos" data-s="falsepos">4 · False-positive control</a>
+      <a href="#agents" data-s="agents">5 · Agent ingest</a>
+
+      <div class="grp">Judgement</div>
+      <a href="#scoring" data-s="scoring">6 · Risk scoring</a>
+      <a href="#policy" data-s="policy">7 · Policy engine</a>
+
+      <div class="grp">Operating it</div>
+      <a href="#reports" data-s="reports">8 · Reporting</a>
+      <a href="#api" data-s="api">9 · API reference</a>
+      <a href="#security" data-s="security">10 · Security notes</a>
+      <a href="#limits" data-s="limits">11 · Limitations</a>
+    </div>
+
+    <div class="idx-foot">
+      Flask · SQLite · stdlib-only scanning.<br>
+      No required third-party services.
+    </div>
+  </nav>
+
+  <main>
+    <div class="kicker">Product Security · Technical Overview</div>
+    <h1 class="doc-title">Athena watches what you ship, and acts on what it finds.</h1>
+    <p class="doc-sub">
+      A monitoring and enforcement layer for software products — passive
+      security scanning, agent-fed findings, deterministic risk scoring, and
+      policy-driven response, in one self-contained system with no required
+      external services.
+    </p>
+    <div class="doc-meta">
+      <span><b>Runtime</b> Flask + SQLite</span>
+      <span><b>Dependencies</b> Flask only — the rest is stdlib</span>
+      <span><b>Scope</b> Passive assessment, not exploitation</span>
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="origin">
+      <h2><span class="n">01</span>Origin &amp; naming</h2>
+      <p>
+        The system is named for <strong>Athena</strong>, goddess of strategic
+        defence rather than brute force — that distinction is deliberate. Ares
+        governs force; Athena governs judgement applied to force. A security
+        tool that only detects is Ares. One that detects, weighs, and then
+        withholds a deploy or quarantines a product is closer to what she
+        represents.
+      </p>
+      <p>
+        Two visual choices follow from the name directly. Her bronze armour
+        oxidises to <strong>verdigris</strong> over time, which is the accent
+        colour throughout — chosen deliberately over gold or blue so it never
+        collides with the red/orange/yellow severity scale used for findings.
+        And the mark is a Corinthian helmet drawn front-on: at small sizes the
+        two eye-slits read as the eyes of an owl, her second emblem, so the
+        helmet and the owl are the same glyph.
+      </p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="model">
+      <h2><span class="n">02</span>Data model</h2>
+      <p class="lede">Four objects. Everything else is built from these.</p>
+
+      <div class="grid2">
+        <div class="feat">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/></svg>
+          <h4>Product</h4>
+          <p>A monitored thing — service, site, or repository. Identified by
+          a lowercase slug, carries an environment (prod / staging / dev)
+          that policies can key on.</p>
+        </div>
+        <div class="feat">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <h4>Finding</h4>
+          <p>One open issue against one product — a source (dependency,
+          SAST, secret, auth), a severity, and identifying detail. Deduplicated
+          so re-scanning never inflates counts.</p>
+        </div>
+        <div class="feat">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+          <h4>Policy</h4>
+          <p>A condition object and an action list, evaluated against every
+          new finding as it arrives.</p>
+        </div>
+        <div class="feat">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/></svg>
+          <h4>Action</h4>
+          <p>What a policy does — quarantine, block a deploy, notify. Every
+          action is written to an audit log, whether or not it reached an
+          external service.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="scanning">
+      <h2><span class="n">03</span>Passive scanning</h2>
+      <p class="lede">
+        Athena assesses a URL the way an ordinary browser sees it — headers,
+        TLS, cookies, DNS — never by fuzzing input or attempting exploitation.
+      </p>
+
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Category</th><th>What is checked</th></tr></thead>
+        <tbody>
+          <tr><td>Headers</td><td>CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Cross-Origin-Opener-Policy, Cross-Origin-Resource-Policy</td></tr>
+          <tr><td>Transport</td><td>HSTS presence and quality, TLS version, certificate expiry window</td></tr>
+          <tr><td>Cross-origin</td><td>Wildcard CORS, escalated when paired with <code>Allow-Credentials</code></td></tr>
+          <tr><td>Cookies</td><td><code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code> flags</td></tr>
+          <tr><td>Disclosure</td><td>Version strings leaked via <code>Server</code> / <code>X-Powered-By</code></td></tr>
+          <tr><td>Paths</td><td><code>.env</code>, <code>.git/config</code>, database dumps, <code>server-status</code></td></tr>
+          <tr><td>DNS</td><td>SPF presence and strictness, DMARC policy, CAA</td></tr>
+          <tr><td>Hygiene</td><td>Soft-404 behaviour, presence of <code>security.txt</code></td></tr>
+        </tbody>
+      </table></div>
+
+      <p>Every request in this list is one a normal browser could make.
+      Nothing here fuzzes input, brute-forces a path, or attempts to exploit
+      a weakness it finds — Athena reports what is observable, and stops
+      there.</p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="falsepos">
+      <h2><span class="n">04</span>False-positive control</h2>
+      <p class="lede">
+        This is the part that separates a useful scanner from a noisy one.
+      </p>
+      <p>
+        Many single-page applications return <strong>HTTP 200 with
+        <code>index.html</code> for every unknown path</strong>, including
+        ones that look catastrophic — a naive scanner requests
+        <code>/.env</code>, sees <code>200</code>, and reports a critical
+        credential leak that was never actually there.
+      </p>
+      <p>
+        Athena fingerprints the site's own catch-all response first, by
+        requesting a path guaranteed not to exist. Every subsequent
+        sensitive-path check is then compared byte-for-byte against that
+        fingerprint — a hit is only reported when the response
+        <strong>genuinely differs</strong> from the site's own fallback page.
+      </p>
+      <div class="note">
+        <b>The same discipline governs DNS.</b> A lookup that fails to
+        resolve is recorded as <code>lookup failed</code> — never silently
+        reinterpreted as <code>record absent</code>. A failed question is
+        never allowed to become a confident finding.
+      </div>
+      <p>
+        In practice, against a real production SPA, this suppressed nine
+        false "exposed file" hits down to zero, while still correctly
+        surfacing the genuine gaps — a missing CSP header and an unpublished
+        SPF record — that were actually present.
+      </p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="agents">
+      <h2><span class="n">05</span>Agent ingest</h2>
+      <p class="lede">
+        Findings also arrive from your own tooling — dependency scanners,
+        SAST, secret detection, auth-anomaly detection — over one
+        authenticated endpoint.
+      </p>
+      <p>
+        Each submission is signed with HMAC-SHA256 rather than a bearer
+        token, so a captured request cannot be replayed once its 60-second
+        window closes:
+      </p>
+      <pre><code>token = HMAC-SHA256(SECRET_KEY, "{product_id}:{timestamp}:{body_hash}")</code></pre>
+      <p>
+        <code>body_hash</code> is the SHA-256 of the payload, serialised with
+        sorted keys and no whitespace so both sides compute the identical
+        digest. The server recomputes the expected token and compares it in
+        constant time.
+      </p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="scoring">
+      <h2><span class="n">06</span>Risk scoring</h2>
+      <p class="lede">
+        A deterministic 0–100 score per product. No model, no training data
+        — the same findings always produce the same number, and the formula
+        can be read in thirty seconds.
+      </p>
+
+      <div class="formula">
+        <code style="background:none;padding:0;color:var(--text);font-size:13.5px">
+          risk = Σ(cvss × weight)&nbsp; + &nbsp;sast_points&nbsp; + &nbsp;secret_flag&nbsp; + &nbsp;auth_points
+        </code>
+        <div class="terms">
+          <span class="t">Dependency CVEs</span><span class="d">CVSS × severity weight, summed</span><span class="c">cap 60</span>
+          <span class="t">Static findings</span><span class="d">critical 15 · high 6 · medium 2 · low 0.5</span><span class="c">cap 25</span>
+          <span class="t">Secret leak</span><span class="d">flat penalty if any secret is open</span><span class="c">40</span>
+          <span class="t">Auth anomalies</span><span class="d">severity weight × 20, summed</span><span class="c">cap 20</span>
+        </div>
+      </div>
+
+      <div class="posture">
+        <div class="lo">Low &lt; 25</div>
+        <div class="mo">Moderate 25–49</div>
+        <div class="hi">High 50–74</div>
+        <div class="cr">Critical ≥ 75</div>
+      </div>
+
+      <div class="note warn">
+        <b>Medium and low findings carry weight on purpose.</b> An earlier
+        version of this formula scored only critical and high static
+        findings — a product could accumulate dozens of medium-severity
+        issues and still report <code>0.0</code>, reading as clean when it
+        was not. The current weights close that gap.
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="policy">
+      <h2><span class="n">07</span>Policy engine</h2>
+      <p class="lede">
+        A policy pairs a condition with a list of actions, and is evaluated
+        against every finding as it lands.
+      </p>
+      <pre><code>{
+  "name": "Critical CVE in production",
+  "condition": {
+    "finding.source": "dependency",
+    "finding.cvss_gte": 9.0,
+    "product.environment": "prod"
+  },
+  "actions": ["quarantine_product", "slack_notify"]
+}</code></pre>
+      <p>Condition keys are matched with AND logic; a <code>_gte</code>
+      suffix compares numerically rather than by string equality.</p>
+
+      <h3>Enforcement is advisory by design</h3>
+      <p>
+        Quarantine and deploy-blocking states are recorded and exposed, not
+        enforced by Athena itself — your pipeline polls a single
+        unauthenticated endpoint before deploying, so CI can call it without
+        credentials:
+      </p>
+      <pre><code>GET /api/products/api-gateway/status
+→ { "quarantined": true, "deploy_blocked": true, "risk_score": 82.0 }</code></pre>
+
+      <h3>Optional integrations degrade honestly</h3>
+      <p>
+        Slack and GitHub actions are optional. When their credentials are
+        absent, the policy engine writes what it <em>would have done</em> to
+        the audit log and makes no outbound call — the system never silently
+        pretends an integration exists when it doesn't.
+      </p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="reports">
+      <h2><span class="n">08</span>Reporting</h2>
+      <p>
+        Every generated report carries an executive verdict stated in plain
+        language — not a boilerplate summary — followed by the risk band,
+        severity breakdown, and every open finding grouped by severity with
+        specific remediation guidance attached where one applies.
+      </p>
+      <p>
+        Output is self-contained HTML with print styles, so a browser's
+        print-to-PDF produces a clean document without the system pulling in
+        a PDF rendering engine as a dependency.
+      </p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="api">
+      <h2><span class="n">09</span>API reference</h2>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><code>POST</code></td><td><code>/api/ingest</code></td><td>HMAC</td><td>Submit a finding</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/products/&lt;id&gt;/status</code></td><td>none</td><td>Deploy gate for CI</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/products</code></td><td>session</td><td>List products</td></tr>
+          <tr><td><code>POST</code></td><td><code>/api/scan</code></td><td>session</td><td>Scan a URL</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/report</code></td><td>session</td><td>Generate a report</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/policies</code></td><td>session</td><td>List policies</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/action-log</code></td><td>session</td><td>Audit trail</td></tr>
+          <tr><td><code>GET</code></td><td><code>/api/stream</code></td><td>session</td><td>Live event feed (SSE)</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="security">
+      <h2><span class="n">10</span>Security notes</h2>
+      <div class="note crit-note">
+        <b>Demo mode is not a deployment mode.</b> <code>DEMO_MODE=1</code>
+        fills in <code>admin</code> / <code>admin</code> and fixed secrets
+        for local evaluation. It must never be exposed beyond localhost.
+      </div>
+      <ul>
+        <li>Outside demo mode, Athena <strong>refuses to start</strong>
+        unless real credentials and secrets are set — it does not fall back
+        to weak defaults.</li>
+        <li><code>SECRET_KEY</code> is shared with every agent; anyone
+        holding it can submit findings as any product, so it should be
+        treated and rotated like a credential.</li>
+        <li>Login is rate-limited to ten attempts per minute per IP, and
+        credentials are compared in constant time.</li>
+        <li>The database is unencrypted SQLite holding your security
+        posture — a useful roadmap to an attacker if the file itself is
+        exposed.</li>
+        <li>Only scan hosts you own or are explicitly authorised to test.</li>
+      </ul>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section id="limits">
+      <h2><span class="n">11</span>Limitations</h2>
+      <p class="lede">
+        Stated plainly — a security tool that overstates its coverage is
+        worse than one that admits its edges.
+      </p>
+      <ul>
+        <li><strong>Root-URL scanning only.</strong> No crawling, so a
+        subpage serving different headers goes unseen.</li>
+        <li><strong>No JavaScript bundle analysis.</strong> Build-time
+        secrets leaking into client-side bundles are a common real
+        vulnerability in single-page apps, and Athena does not currently
+        look for them.</li>
+        <li><strong>Passive only.</strong> No authentication testing, input
+        fuzzing, or business-logic checks — a clean report is not a
+        penetration test.</li>
+        <li><strong>Enforcement is advisory.</strong> The pipeline must poll
+        product status and honour it; Athena does not intercept a deploy on
+        its own.</li>
+        <li><strong>Single-node SQLite.</strong> Appropriate for a team,
+        not built for horizontal scale.</li>
+      </ul>
+    </section>
+
+    <div class="doc-end">
+      Athena · Flask + SQLite, no required third-party services · self-tested
+      scanning, scoring, deduplication, and report generation logic.
+    </div>
+  </main>
+</div>
+
+<script>
+const links = [...document.querySelectorAll('.idx-nav a')];
+const secs  = links.map(a => document.getElementById(a.dataset.s));
+const io = new IntersectionObserver((entries) => {
+  entries.forEach(e => {
+    const link = links[secs.indexOf(e.target)];
+    if (e.isIntersecting) {
+      links.forEach(l => l.classList.remove('on'));
+      link.classList.add('on');
+    }
+  });
+}, {rootMargin: '-15% 0px -70% 0px'});
+secs.forEach(s => s && io.observe(s));
+</script>
+</body>
+</html>

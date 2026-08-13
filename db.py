@@ -1,0 +1,360 @@
+"""
+SQLite persistence for Athena.
+"""
+
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from contextlib import contextmanager
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DB_PATH = os.environ.get("ATHENA_DB_PATH", os.path.join(DATA_DIR, "athena.db"))
+
+_local = threading.local()
+_init_lock = threading.Lock()
+_initialized = False
+
+
+def _utcnow_iso():
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def get_connection():
+    if not getattr(_local, "conn", None):
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        _local.conn = conn
+    return _local.conn
+
+
+@contextmanager
+def db_cursor():
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        yield cur
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def init_db():
+    global _initialized
+    with _init_lock:
+        if _initialized:
+            return
+        with db_cursor() as cur:
+            cur.executescript("""
+                CREATE TABLE IF NOT EXISTS products (
+                    product_id   TEXT PRIMARY KEY,
+                    name         TEXT NOT NULL,
+                    repo_url     TEXT,
+                    language     TEXT DEFAULT 'python',
+                    team         TEXT,
+                    environment  TEXT DEFAULT 'prod',
+                    risk_score   REAL DEFAULT 0.0,
+                    quarantined  INTEGER DEFAULT 0,
+                    deploy_blocked INTEGER DEFAULT 0,
+                    last_scan    TEXT,
+                    created_at   TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS findings (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id  TEXT NOT NULL REFERENCES products(product_id),
+                    source      TEXT NOT NULL,
+                    severity    TEXT NOT NULL DEFAULT 'medium',
+                    title       TEXT NOT NULL,
+                    detail      TEXT,
+                    cvss        REAL,
+                    cve_id      TEXT,
+                    rule_id     TEXT,
+                    file_path   TEXT,
+                    line_num    INTEGER,
+                    resolved    INTEGER DEFAULT 0,
+                    created_at  TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_events (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id  TEXT NOT NULL,
+                    agent_type  TEXT NOT NULL,
+                    payload_json TEXT,
+                    received_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS policies (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name        TEXT NOT NULL,
+                    condition_json TEXT NOT NULL,
+                    action_json TEXT NOT NULL,
+                    enabled     INTEGER DEFAULT 1,
+                    created_at  TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS cve_cache (
+                    cve_id       TEXT PRIMARY KEY,
+                    cvss_score   REAL,
+                    severity     TEXT,
+                    description  TEXT,
+                    published    TEXT,
+                    last_modified TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS action_log (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id  TEXT,
+                    action_type TEXT NOT NULL,
+                    detail      TEXT,
+                    triggered_by TEXT,
+                    created_at  TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_findings_product ON findings(product_id);
+                CREATE INDEX IF NOT EXISTS idx_findings_resolved ON findings(resolved);
+                CREATE INDEX IF NOT EXISTS idx_agent_events_product ON agent_events(product_id);
+            """)
+        _initialized = True
+
+
+# ── Products ──────────────────────────────────────────────────────────────────
+
+def get_all_products():
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM products ORDER BY risk_score DESC")
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_product(product_id):
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM products WHERE product_id = ?", (product_id,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+def upsert_product(product_id, name, repo_url=None, language="python",
+                   team=None, environment="prod"):
+    now = _utcnow_iso()
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO products (product_id, name, repo_url, language, team,
+                                  environment, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(product_id) DO UPDATE SET
+                name=excluded.name, repo_url=excluded.repo_url,
+                language=excluded.language, team=excluded.team,
+                environment=excluded.environment
+        """, (product_id, name, repo_url, language, team, environment, now))
+
+
+def delete_product(product_id):
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM findings WHERE product_id = ?", (product_id,))
+        cur.execute("DELETE FROM agent_events WHERE product_id = ?", (product_id,))
+        cur.execute("DELETE FROM products WHERE product_id = ?", (product_id,))
+        return cur.rowcount > 0
+
+
+def set_product_quarantined(product_id, quarantined: bool):
+    with db_cursor() as cur:
+        cur.execute("UPDATE products SET quarantined = ? WHERE product_id = ?",
+                    (1 if quarantined else 0, product_id))
+
+
+def set_deploy_blocked(product_id, blocked: bool):
+    with db_cursor() as cur:
+        cur.execute("UPDATE products SET deploy_blocked = ? WHERE product_id = ?",
+                    (1 if blocked else 0, product_id))
+
+
+def update_risk_score(product_id, score):
+    with db_cursor() as cur:
+        cur.execute("UPDATE products SET risk_score = ?, last_scan = ? WHERE product_id = ?",
+                    (round(score, 1), _utcnow_iso(), product_id))
+
+
+# ── Findings ──────────────────────────────────────────────────────────────────
+
+def add_finding(product_id, source, severity, title, detail=None, cvss=None,
+                cve_id=None, rule_id=None, file_path=None, line_num=None):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO findings
+                (product_id, source, severity, title, detail, cvss, cve_id,
+                 rule_id, file_path, line_num, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (product_id, source, severity, title, detail, cvss, cve_id,
+              rule_id, file_path, line_num, _utcnow_iso()))
+        return cur.lastrowid
+
+
+def get_finding(finding_id):
+    """Fetch one finding by primary key — used after an insert, so callers
+    never have to guess which row is 'newest' from a re-sorted list."""
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM findings WHERE id = ?", (finding_id,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+def get_findings(product_id=None, source=None, severity=None, resolved=False,
+                 limit=200):
+    clauses, params = ["resolved = ?"], [1 if resolved else 0]
+    if product_id:
+        clauses.append("product_id = ?"); params.append(product_id)
+    if source:
+        clauses.append("source = ?"); params.append(source)
+    if severity:
+        clauses.append("severity = ?"); params.append(severity)
+    where = " AND ".join(clauses)
+    with db_cursor() as cur:
+        cur.execute(f"SELECT * FROM findings WHERE {where} ORDER BY created_at DESC LIMIT ?",
+                    params + [limit])
+        return [dict(r) for r in cur.fetchall()]
+
+
+def resolve_finding(finding_id):
+    with db_cursor() as cur:
+        cur.execute("UPDATE findings SET resolved = 1 WHERE id = ?", (finding_id,))
+
+
+def finding_exists(product_id, source, rule_id, file_path, line_num):
+    """Deduplication check.
+
+    NULL-safe on purpose: add_finding() leaves omitted columns as NULL, and in
+    SQL `NULL = 0` and `NULL = ''` are never true — so a plain `=` comparison
+    silently fails to match and every re-scan re-inserts the same finding.
+    COALESCE normalises both sides so callers can omit fields freely.
+    """
+    with db_cursor() as cur:
+        cur.execute("""
+            SELECT 1 FROM findings
+            WHERE product_id = ?
+              AND source     = ?
+              AND COALESCE(rule_id,   '') = COALESCE(?, '')
+              AND COALESCE(file_path, '') = COALESCE(?, '')
+              AND COALESCE(line_num,   0) = COALESCE(?,  0)
+              AND resolved = 0
+        """, (product_id, source, rule_id, file_path, line_num))
+        return cur.fetchone() is not None
+
+
+def _dedup_selftest():
+    """Fails if the NULL-safe dedup regresses."""
+    init_db()
+    upsert_product("dedup-probe", "Dedup Probe", environment="dev")
+    try:
+        add_finding("dedup-probe", "sast", "low", "t", rule_id="R1",
+                    file_path="https://x/")            # line_num left NULL
+        assert finding_exists("dedup-probe", "sast", "R1", "https://x/", 0), \
+            "NULL line_num must match a 0 probe"
+        assert finding_exists("dedup-probe", "sast", "R1", "https://x/", None), \
+            "NULL line_num must match a None probe"
+        assert not finding_exists("dedup-probe", "sast", "R2", "https://x/", 0), \
+            "different rule_id must not match"
+        print("db dedup selftest OK")
+    finally:
+        delete_product("dedup-probe")
+
+
+# ── Agent events ──────────────────────────────────────────────────────────────
+
+def log_agent_event(product_id, agent_type, payload_json):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO agent_events (product_id, agent_type, payload_json, received_at)
+            VALUES (?, ?, ?, ?)
+        """, (product_id, agent_type, payload_json, _utcnow_iso()))
+
+
+# ── Policies ──────────────────────────────────────────────────────────────────
+
+def get_policies(enabled_only=True):
+    with db_cursor() as cur:
+        q = "SELECT * FROM policies WHERE enabled=1" if enabled_only else "SELECT * FROM policies"
+        cur.execute(q + " ORDER BY id")
+        return [dict(r) for r in cur.fetchall()]
+
+
+def add_policy(name, condition_json, action_json):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO policies (name, condition_json, action_json, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (name, condition_json, action_json, _utcnow_iso()))
+        return cur.lastrowid
+
+
+def delete_policy(policy_id):
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM policies WHERE id = ?", (policy_id,))
+
+
+# ── CVE cache ─────────────────────────────────────────────────────────────────
+
+def upsert_cve(cve_id, cvss_score, severity, description, published, last_modified):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO cve_cache (cve_id, cvss_score, severity, description, published, last_modified)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cve_id) DO UPDATE SET
+                cvss_score=excluded.cvss_score, severity=excluded.severity,
+                description=excluded.description, last_modified=excluded.last_modified
+        """, (cve_id, cvss_score, severity, description, published, last_modified))
+
+
+def get_cve(cve_id):
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM cve_cache WHERE cve_id = ?", (cve_id,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+# ── Action log ────────────────────────────────────────────────────────────────
+
+def log_action(product_id, action_type, detail, triggered_by="policy"):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO action_log (product_id, action_type, detail, triggered_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (product_id, action_type, detail, triggered_by, _utcnow_iso()))
+
+
+def get_action_log(product_id=None, limit=100):
+    with db_cursor() as cur:
+        if product_id:
+            cur.execute("SELECT * FROM action_log WHERE product_id=? ORDER BY created_at DESC LIMIT ?",
+                        (product_id, limit))
+        else:
+            cur.execute("SELECT * FROM action_log ORDER BY created_at DESC LIMIT ?", (limit,))
+        return [dict(r) for r in cur.fetchall()]
+
+
+# ── Stats ─────────────────────────────────────────────────────────────────────
+
+def get_stats():
+    """One round trip instead of five — this runs on every dashboard load
+    plus every 5-second SSE tick, so the query count multiplies fast."""
+    with db_cursor() as cur:
+        cur.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM products)                                   AS total_products,
+                (SELECT COUNT(*) FROM products WHERE quarantined=1)               AS quarantined,
+                (SELECT COUNT(*) FROM findings WHERE resolved=0)                  AS open_findings,
+                (SELECT COUNT(*) FROM findings
+                  WHERE resolved=0 AND severity='critical')                       AS critical_findings,
+                (SELECT AVG(risk_score) FROM products)                            AS avg_risk_score
+        """)
+        r = cur.fetchone()
+        return {
+            "total_products":    r["total_products"],
+            "quarantined":       r["quarantined"],
+            "open_findings":     r["open_findings"],
+            "critical_findings": r["critical_findings"],
+            "avg_risk_score":    round(r["avg_risk_score"] or 0.0, 1),
+        }

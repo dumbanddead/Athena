@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Athena">
+  <title>Athena</title>
+  <!--
+    Corinthian helmet, front view. The two eye slits are cut with fill-rule
+    evenodd, and the gap between them forms the nose guard for free.
+    At 16px the slits read as a pair of owl eyes, which is the intent:
+    Athena's helmet and Athena's owl are the same silhouette.
+  -->
+  <path fill="currentColor" fill-rule="evenodd" d="
+    M16 2.2
+    C9.0 2.2 3.4 7.9 3.4 14.8
+    v10.9
+    c0 1.9 1.6 3.5 3.5 3.5
+    h1.8
+    c1.9 0 3.5-1.6 3.5-3.5
+    v-3.1
+    c0-.5.4-.9.9-.9
+    h5.8
+    c.5 0 .9.4.9.9
+    v3.1
+    c0 1.9 1.6 3.5 3.5 3.5
+    h1.8
+    c1.9 0 3.5-1.6 3.5-3.5
+    V14.8
+    C28.6 7.9 23.0 2.2 16 2.2
+    Z
+    M14.0 11.6
+    H9.2
+    c-.7 0-1.2.5-1.2 1.2
+    v2.6
+    c0 .7.5 1.2 1.2 1.2
+    h4.8
+    c.7 0 1.2-.5 1.2-1.2
+    v-2.6
+    c0-.7-.5-1.2-1.2-1.2
+    Z
+    M22.8 11.6
+    H18.0
+    c-.7 0-1.2.5-1.2 1.2
+    v2.6
+    c0 .7.5 1.2 1.2 1.2
+    h4.8
+    c.7 0 1.2-.5 1.2-1.2
+    v-2.6
+    c0-.7-.5-1.2-1.2-1.2
+    Z
+  "/>
+</svg>
