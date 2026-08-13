@@ -4,8 +4,8 @@ Flask application: dashboard UI, agent ingest API, scanning, and reporting.
 """
 
 from flask import (
-    Flask, render_template, jsonify, request, Response,
-    stream_with_context, session, redirect, url_for, send_from_directory,
+    Flask, jsonify, request, Response,
+    stream_with_context, session, send_from_directory,
 )
 import json
 import logging
@@ -96,7 +96,7 @@ DASH_PASS    = CFG["dash_pass"]
 BIND_HOST    = CFG["host"]
 BIND_PORT    = CFG["port"]
 
-app = Flask(__name__, static_folder="frontend/dist", static_url_path="/assets")
+app = Flask(__name__, static_folder=None)
 app.secret_key = CFG["secret"]
 
 # Session cookie hardening. SECURE is off only in DEMO_MODE — that's
@@ -117,16 +117,12 @@ SPA_DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 # Athena's own scanner flags every one of these when missing — set on every
 # response so the tool that checks for this doesn't fail its own check.
 #
-# script-src/style-src need 'unsafe-inline': the dashboard and login page are
-# single inline-script files with no build step (see README — no bundler by
-# design). A strict CSP would require externalising and nonce-signing that
-# script, which is a real hardening step but a separate piece of work from
-# closing today's scan findings; noted here rather than silently assumed.
+# Scripts and styles are bundled by Vite into /assets — no inline needed.
 _SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
         "frame-ancestors 'none'; "
@@ -229,23 +225,11 @@ def require_login():
     if not logged_in():
         if request.path.startswith("/api/"):
             return jsonify({"error": "authentication required"}), 401
-        return redirect(url_for("spa_index"))
+        # SPA handles the login screen
+        return None
 
 
-# ── SPA serving ───────────────────────────────────────────────────────────────
-
-@app.route("/")
-@app.route("/products")
-@app.route("/findings")
-@app.route("/dependencies")
-@app.route("/policies")
-@app.route("/action-log")
-@app.route("/login")
-def spa_index():
-    if spa_available():
-        return send_from_directory(SPA_DIST, "index.html")
-    return render_template("login.html", error=None, notice=None, demo_mode=DEMO_MODE)
-
+# ── Built SPA assets (Vite writes hashed files under frontend/dist/assets) ───
 
 @app.route("/assets/<path:filename>")
 def spa_assets(filename):
@@ -991,6 +975,22 @@ if DEMO_MODE:
     _seed_demo_products()
 
 threading.Thread(target=_ticker, daemon=True).start()
+
+
+# Catch-all last so it never shadows /api/* or /health.
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def spa_index(path):
+    if path.startswith("api/") or path == "health":
+        return jsonify({"error": "not found"}), 404
+    if spa_available():
+        return send_from_directory(SPA_DIST, "index.html")
+    return (
+        "Athena UI is not built. From frontend/: npm install && npm run build",
+        503,
+        {"Content-Type": "text/plain; charset=utf-8"},
+    )
+
 
 if __name__ == "__main__":
     logger.info("Athena starting on http://%s:%s", BIND_HOST, BIND_PORT)

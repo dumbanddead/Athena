@@ -56,6 +56,7 @@ it *would* have done and makes no outbound call.
 ```bash
 cd Athena
 pip install -r requirements.txt
+cd frontend && npm install && npm run build && cd ..
 ```
 
 ```bash
@@ -429,9 +430,7 @@ Athena/
 │   ├── agent_auth.py     Shared HMAC signing
 │   ├── product_sim.py    Demo event generator
 │   └── nvd_sync.py       NVD CVE cache (free tier)
-├── frontend/dist/        Dashboard UI (no build step)
-├── brand/                Logo mark
-├── templates/            Server-rendered login fallback
+├── frontend/             React dashboard (Vite) — `npm run build` → dist/
 ├── docs/
 │   ├── security-protocol.md   Auth, SSRF, policy evaluation — mechanism by mechanism
 │   └── whitepaper.html        Standalone technical overview
