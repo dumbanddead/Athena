@@ -432,8 +432,11 @@ Athena/
 │   └── nvd_sync.py       NVD CVE cache (free tier)
 ├── frontend/             React dashboard (Vite) — `npm run build` → dist/
 ├── docs/
+│   ├── WHITEPAPER.md          Technical whitepaper (as-built 0.1.0)
+│   ├── PRD.md                 Product requirements
+│   ├── FOC.md                 Full operational capability / go-live
 │   ├── security-protocol.md   Auth, SSRF, policy evaluation — mechanism by mechanism
-│   └── whitepaper.html        Standalone technical overview
+│   └── whitepaper.html        Standalone HTML overview (legacy reading copy)
 ├── data/                 SQLite database
 ├── reports/              Generated reports
 ├── SECURITY.md           Vulnerability disclosure for Athena itself
@@ -506,6 +509,9 @@ Found a real vulnerability in Athena itself? See [SECURITY.md](SECURITY.md).
 
 For how auth, the policy engine, and the SSRF guard actually work
 mechanism-by-mechanism, see [docs/security-protocol.md](docs/security-protocol.md).
+The product specification is [docs/PRD.md](docs/PRD.md). The technical overview
+is [docs/WHITEPAPER.md](docs/WHITEPAPER.md). Full operational capability
+(when a deployment may be called production-ready) is [docs/FOC.md](docs/FOC.md).
 
 ## License
 
