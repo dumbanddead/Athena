@@ -1,5 +1,8 @@
 # Athena
 
+[![Selftests](https://github.com/dumbanddead/Athena/actions/workflows/test.yml/badge.svg)](https://github.com/dumbanddead/Athena/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-informational.svg)](LICENSE)
+
 **Product security monitoring, watched and enforced.**
 
 Athena tracks the security posture of your software products, scores the risk,
@@ -385,3 +388,22 @@ than one that admits its edges.
 - **Enforcement is advisory.** Athena records quarantine state; your pipeline
   must poll and honour it.
 - **Single-node SQLite.** Fine for a team; not built for horizontal scale.
+
+---
+
+## Contributing
+
+Every change should keep the selftest suite green — CI runs it on every push
+and PR. To check locally before pushing:
+
+```bash
+python web_scanner.py && python risk_scorer.py && python report.py
+python -c "import db; db._dedup_selftest()"
+```
+
+Found a real vulnerability in Athena itself? See [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE). Use it, fork it, ship it commercially; just
+keep the copyright notice.

@@ -1,0 +1,45 @@
+name: Selftests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install -r requirements.txt
+
+      # Each of these guards a bug that actually shipped and was caught —
+      # see the module docstrings / selftest comments for which one.
+      - name: web_scanner.py — URL parsing, DNS logic, SSRF guard
+        run: python web_scanner.py
+
+      - name: risk_scorer.py — scoring formula
+        run: python risk_scorer.py
+
+      - name: report.py — HTML rendering + XSS escaping
+        run: python report.py
+
+      - name: db.py — NULL-safe deduplication
+        run: python -c "import db; db._dedup_selftest()"
+
+      - name: dashboard.py — app boots in DEMO_MODE and answers /health
+        env:
+          DEMO_MODE: "1"
+        run: |
+          python dashboard.py &
+          for i in $(seq 1 10); do
+            curl -sf http://127.0.0.1:5050/health && exit 0
+            sleep 1
+          done
+          echo "dashboard.py never became healthy" >&2
+          exit 1
