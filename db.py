@@ -2,6 +2,8 @@
 SQLite persistence for Athena.
 """
 
+import hashlib
+import hmac
 import os
 import sqlite3
 import threading
@@ -117,6 +119,14 @@ def init_db():
                     created_at  TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS users (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username      TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role          TEXT NOT NULL DEFAULT 'operator',
+                    created_at    TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_findings_product ON findings(product_id);
                 CREATE INDEX IF NOT EXISTS idx_findings_resolved ON findings(resolved);
                 CREATE INDEX IF NOT EXISTS idx_agent_events_product ON agent_events(product_id);
@@ -139,6 +149,97 @@ def _migrate(cur):
     for col, decl in (("standard_ref", "TEXT"), ("ai_summary", "TEXT")):
         if col not in existing:
             cur.execute(f"ALTER TABLE findings ADD COLUMN {col} {decl}")
+
+
+# ── Users & auth ──────────────────────────────────────────────────────────────
+# stdlib PBKDF2 rather than a new bcrypt/argon2 dependency — 200k iterations
+# of SHA-256 is a reasonable stdlib-only cost factor. Salt is per-password,
+# comparison is constant-time, same discipline as the HMAC agent auth.
+
+ROLES = ("viewer", "operator", "admin")
+_PBKDF2_ITERATIONS = 200_000
+
+
+def _hash_password(password: str, salt: bytes = None) -> str:
+    salt = salt or os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PBKDF2_ITERATIONS)
+    return salt.hex() + ":" + dk.hex()
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, hash_hex = stored_hash.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+    except (ValueError, AttributeError):
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PBKDF2_ITERATIONS)
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+def create_user(username: str, password: str, role: str = "operator"):
+    if role not in ROLES:
+        raise ValueError(f"invalid role: {role}")
+    with db_cursor() as cur:
+        cur.execute(
+            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+            (username, _hash_password(password), role, _utcnow_iso()))
+        return cur.lastrowid
+
+
+def get_user_by_username(username: str):
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE username = ?", (username,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+def get_user(user_id: int):
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+def list_users():
+    with db_cursor() as cur:
+        cur.execute("SELECT id, username, role, created_at FROM users ORDER BY created_at")
+        return [dict(r) for r in cur.fetchall()]   # password_hash deliberately never selected
+
+
+def count_admins() -> int:
+    with db_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        return cur.fetchone()[0]
+
+
+def set_user_role(user_id: int, role: str):
+    if role not in ROLES:
+        raise ValueError(f"invalid role: {role}")
+    with db_cursor() as cur:
+        cur.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+
+
+def set_user_password(user_id: int, password: str):
+    with db_cursor() as cur:
+        cur.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                    (_hash_password(password), user_id))
+
+
+def delete_user(user_id: int):
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return cur.rowcount > 0
+
+
+def verify_login(username: str, password: str):
+    """Returns the user dict on success, None on failure. Runs the same
+    PBKDF2 comparison whether or not the username exists, so a login
+    attempt against a nonexistent user doesn't respond measurably faster
+    than one against a real user with a wrong password."""
+    user = get_user_by_username(username)
+    dummy_hash = "00" * 16 + ":" + "00" * 32
+    ok = _verify_password(password, user["password_hash"] if user else dummy_hash)
+    return user if (user and ok) else None
 
 
 # ── Products ──────────────────────────────────────────────────────────────────
@@ -344,6 +445,46 @@ def _product_dir_selftest():
     finally:
         delete_product("dir-probe")
         shutil.rmtree(product_dir("dir-probe"), ignore_errors=True)
+
+
+def _users_selftest():
+    """Password hashing, role validation, and login must all behave exactly
+    as the auth layer assumes — this is the thing that gates every account
+    in the system, so it gets checked directly rather than trusted."""
+    init_db()
+    existing = get_user_by_username("selftest-probe")
+    if existing:
+        delete_user(existing["id"])
+    uid = create_user("selftest-probe", "correct horse battery staple", role="operator")
+    try:
+        u = get_user(uid)
+        assert u["username"] == "selftest-probe"
+        assert u["role"] == "operator"
+        assert "password" not in str(list_users())  # list_users() must never leak hashes
+
+        assert verify_login("selftest-probe", "correct horse battery staple") is not None, \
+            "correct password must verify"
+        assert verify_login("selftest-probe", "wrong password") is None, \
+            "wrong password must not verify"
+        assert verify_login("no-such-user-at-all", "anything") is None, \
+            "nonexistent user must not verify (and must not raise)"
+
+        set_user_role(uid, "admin")
+        assert get_user(uid)["role"] == "admin"
+        try:
+            set_user_role(uid, "not-a-real-role")
+            raise AssertionError("invalid role must be rejected")
+        except ValueError:
+            pass
+
+        set_user_password(uid, "a different password")
+        assert verify_login("selftest-probe", "a different password") is not None
+        assert verify_login("selftest-probe", "correct horse battery staple") is None, \
+            "old password must stop working after a change"
+
+        print("db users selftest OK")
+    finally:
+        delete_user(uid)
 
 
 # ── Agent events ──────────────────────────────────────────────────────────────

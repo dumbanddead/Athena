@@ -35,10 +35,11 @@ jobs:
       - name: policy_engine.py — condition matching, ordinal severity, webhook actions
         run: python policy_engine.py
 
-      - name: db.py — NULL-safe dedup + per-product directories
+      - name: db.py — NULL-safe dedup, per-product directories, user accounts
         run: |
           python -c "import db; db._dedup_selftest()"
           python -c "import db; db._product_dir_selftest()"
+          python -c "import db; db._users_selftest()"
 
       - name: dashboard.py — app boots in DEMO_MODE and answers /health
         env:

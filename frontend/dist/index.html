@@ -562,6 +562,10 @@ tbody tr:hover td{background:#ffffff04}
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
       Action Log
     </a>
+    <a href="#" id="nav-team" onclick="nav('team');return false" data-page="team" style="display:none">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>
+      Team
+    </a>
   </nav>
 
   <div id="sidebar-footer">
@@ -569,7 +573,7 @@ tbody tr:hover td{background:#ffffff04}
       <div class="user-avatar" id="user-avatar">A</div>
       <div>
         <div class="user-name" id="user-name">—</div>
-        <div class="user-role">Operator</div>
+        <div class="user-role" id="user-role">—</div>
       </div>
     </div>
     <button id="btn-logout" onclick="doLogout()">Sign out</button>
@@ -667,6 +671,10 @@ setInterval(tickClock, 1000); tickClock();
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 let currentUser = null;
+let currentUserRole = 'viewer';
+
+function isAdmin(){ return currentUserRole === 'admin'; }
+function isOperatorOrAbove(){ return currentUserRole === 'admin' || currentUserRole === 'operator'; }
 
 async function checkAuth(){
   try {
@@ -675,9 +683,12 @@ async function checkAuth(){
     if (d.demo_mode) $('demo-hint').style.display = 'block';
     if (d.logged_in) {
       currentUser = d.user;
+      currentUserRole = d.role || 'viewer';
       $('login-overlay').style.display = 'none';
       $('user-name').textContent = d.user;
+      $('user-role').textContent = currentUserRole.charAt(0).toUpperCase() + currentUserRole.slice(1);
       $('user-avatar').textContent = (d.user||'?')[0].toUpperCase();
+      document.getElementById('nav-team').style.display = isAdmin() ? '' : 'none';
       startSSE();
       API('/api/stats').then(r => r.json()).then(updateTicker).catch(() => {});
       nav('overview');
@@ -795,7 +806,8 @@ function nav(page){
     a.classList.toggle('active', a.dataset.page === page);
   });
   const titles = {overview:'Overview', products:'Products', findings:'Findings',
-    scan:'Scan URL', reports:'Reports', policies:'Policies', 'action-log':'Action Log'};
+    scan:'Scan URL', reports:'Reports', policies:'Policies', 'action-log':'Action Log',
+    team:'Team'};
   $('page-title').textContent = titles[page] || page;
   renderPage(page);
 }
@@ -896,6 +908,7 @@ async function renderPage(page){
     else if (page === 'reports')     el.innerHTML = await pageReports();
     else if (page === 'policies')    el.innerHTML = await pagePolicies();
     else if (page === 'action-log')  el.innerHTML = await pageActionLog();
+    else if (page === 'team')        el.innerHTML = await pageTeam();
     else if (page === 'product-detail') el.innerHTML = await pageProductDetail(currentProductId);
     applyPhysics(el);
   } catch(e) {
@@ -1482,6 +1495,97 @@ async function pageActionLog(){
       </table>
     </div>
   </div>`;
+}
+
+// ── Team ──────────────────────────────────────────────────────────────────────
+// Admin-only page (also hidden from the nav for non-admins) — real
+// enforcement is server-side (@require_role("admin")), this just keeps the
+// UI from offering a control that would 403 anyway.
+async function pageTeam(){
+  if (!isAdmin()) {
+    return `<div class="empty-state"><p>Only admins can manage team members.</p></div>`;
+  }
+  const r = await API('/api/users');
+  const users = await r.json() || [];
+  return `
+  <div style="display:flex;justify-content:flex-end;margin-bottom:16px">
+    <button class="btn btn-primary" onclick="showAddUser()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      Add Team Member
+    </button>
+  </div>
+  <div class="panel">
+    <div class="panel-head">
+      <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>Team</h3>
+      <span class="count-badge">${users.length}</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Username</th><th>Role</th><th>Joined</th><th></th></tr></thead>
+        <tbody>
+          ${users.map(u=>`
+          <tr>
+            <td style="font-weight:600;color:var(--text)">${esc(u.username)}${u.username===currentUser?' <span style="color:var(--text3);font-weight:400;font-size:11px">(you)</span>':''}</td>
+            <td>
+              <select onchange="changeUserRole(${u.id}, this.value)" ${u.username===currentUser?'disabled':''}
+                style="background:var(--surface);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:12px;padding:4px 8px">
+                ${['viewer','operator','admin'].map(r=>`<option value="${r}" ${r===u.role?'selected':''}>${r}</option>`).join('')}
+              </select>
+            </td>
+            <td style="color:var(--text3);font-size:11.5px">${relTime(u.created_at)}</td>
+            <td><button class="btn btn-xs btn-danger" ${u.username===currentUser?'disabled title="Cannot delete your own account"':''}
+                onclick="deleteUser(${u.id},'${esc(u.username)}')">Remove</button></td>
+          </tr>`).join('') || `<tr><td colspan="4"><div class="empty-state"><p>No team members</p></div></td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+function showAddUser(){
+  showModal(`
+    <h3>Add Team Member</h3>
+    <div class="modal-field"><label>Username</label>
+      <input id="u-name" placeholder="jsmith" autocomplete="off"></div>
+    <div class="modal-field"><label>Password</label>
+      <input id="u-pass" type="password" placeholder="At least 8 characters" autocomplete="new-password"></div>
+    <div class="modal-field"><label>Role</label>
+      <select id="u-role">
+        <option value="viewer">Viewer — read-only</option>
+        <option value="operator" selected>Operator — scan, quarantine, resolve</option>
+        <option value="admin">Admin — full control, including team management</option>
+      </select>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitAddUser()">Add Member</button>
+    </div>`);
+}
+
+async function submitAddUser(){
+  const username = $('u-name').value.trim();
+  const password = $('u-pass').value;
+  const role = $('u-role').value;
+  if (!username || !password) { toast('Username and password are required', 'err'); return; }
+  const r = await POST('/api/users', {username, password, role});
+  const d = await r.json();
+  if (r.ok) { closeModal(); toast('Team member added', 'ok'); renderPage('team'); }
+  else toast(d.error || 'Failed to add member', 'err');
+}
+
+async function changeUserRole(userId, role){
+  const r = await POST(`/api/users/${userId}/role`, {role});
+  const d = await r.json();
+  if (r.ok) toast('Role updated', 'ok');
+  else { toast(d.error || 'Failed to update role', 'err'); renderPage('team'); }
+}
+
+async function deleteUser(userId, username){
+  if (!confirm(`Remove ${username} from the team?`)) return;
+  const r = await DEL(`/api/users/${userId}`);
+  const d = await r.json();
+  if (r.ok) { toast('Team member removed', 'ok'); renderPage('team'); }
+  else toast(d.error || 'Failed to remove member', 'err');
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────

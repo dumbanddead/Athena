@@ -368,6 +368,27 @@ variables are unset, rather than falling back to weak defaults.
 
 ---
 
+## Team & roles
+
+Real accounts, not one shared login. Three roles:
+
+| Role | Can do |
+|---|---|
+| `viewer` | Read everything, change nothing |
+| `operator` | + scan URLs, quarantine/unquarantine, resolve findings, trigger AI triage, sync threat intel |
+| `admin` | + delete products, manage policies, manage team members |
+
+The first user is bootstrapped from `DASH_USER`/`DASH_PASS` on first startup
+(a one-time thing — restarting the process never resets an existing admin's
+password). Manage the rest from the **Team** page (admin-only), or via
+`/api/users`. The system won't let you delete or demote the last admin
+account, and won't let you delete the account you're currently logged in as.
+
+Passwords are PBKDF2-SHA256 (200k iterations, stdlib `hashlib` — no new
+dependency), salted per-password, verified in constant time. Every write
+action's audit-log entry now names the real user who did it, not a fixed
+`"operator"` placeholder.
+
 ## Security notes
 
 Read this before putting Athena anywhere other than localhost.

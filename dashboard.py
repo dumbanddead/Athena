@@ -13,7 +13,6 @@ import os
 import sys
 import threading
 import time
-import hmac
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -160,12 +159,17 @@ def logged_in():
     if AUTH_DISABLED:
         session.setdefault("logged_in", True)
         session.setdefault("user", DASH_USER or "admin")
+        session.setdefault("role", "admin")
         return True
     return bool(session.get("logged_in"))
 
 
-def _cred_eq(a, b):
-    return hmac.compare_digest((a or "").encode(), (b or "").encode())
+def current_user():
+    return session.get("user")
+
+
+def current_role():
+    return session.get("role", "viewer")
 
 
 def api_login_required(f):
@@ -175,6 +179,26 @@ def api_login_required(f):
             return jsonify({"error": "authentication required"}), 401
         return f(*args, **kwargs)
     return wrapper
+
+
+# Role hierarchy: viewer < operator < admin. Every write action is either
+# operator (day-to-day: scan, quarantine, resolve) or admin (destructive or
+# account-affecting: delete, policies, user management). A viewer can look
+# at everything but change nothing — the read-only auditor/exec seat.
+_ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2}
+
+
+def require_role(min_role):
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            if not logged_in():
+                return jsonify({"error": "authentication required"}), 401
+            if _ROLE_RANK.get(current_role(), 0) < _ROLE_RANK[min_role]:
+                return jsonify({"error": f"requires '{min_role}' role or higher"}), 403
+            return f(*args, **kwargs)
+        return wrapper
+    return decorator
 
 
 # Keyed by (bucket, ip) so login attempts and scan requests don't share one
@@ -235,16 +259,20 @@ def api_auth_login():
     if AUTH_DISABLED:
         session["logged_in"] = True
         session["user"] = DASH_USER or "admin"
-        return jsonify({"ok": True, "user": session["user"], "demo_mode": DEMO_MODE})
+        session["role"] = "admin"
+        return jsonify({"ok": True, "user": session["user"], "role": "admin", "demo_mode": DEMO_MODE})
     ip = request.remote_addr or "unknown"
     if not _rate_limit(ip):
         return jsonify({"error": "Too many attempts. Try again shortly."}), 429
     body = request.get_json(silent=True) or {}
     u, p = body.get("username", ""), body.get("password", "")
-    if _cred_eq(u, DASH_USER) and _cred_eq(p, DASH_PASS):
+    user = db.verify_login(u, p)
+    if user:
         session["logged_in"] = True
-        session["user"] = u
-        return jsonify({"ok": True, "user": u, "demo_mode": DEMO_MODE})
+        session["user_id"] = user["id"]
+        session["user"] = user["username"]
+        session["role"] = user["role"]
+        return jsonify({"ok": True, "user": user["username"], "role": user["role"], "demo_mode": DEMO_MODE})
     return jsonify({"error": "Invalid credentials"}), 401
 
 
@@ -252,13 +280,73 @@ def api_auth_login():
 def api_auth_me():
     if not logged_in():
         return jsonify({"logged_in": False, "demo_mode": DEMO_MODE}), 401
-    return jsonify({"logged_in": True, "user": session.get("user"), "demo_mode": DEMO_MODE})
+    return jsonify({"logged_in": True, "user": session.get("user"),
+                    "role": current_role(), "demo_mode": DEMO_MODE})
 
 
 @app.route("/api/auth/logout", methods=["POST"])
 def api_auth_logout():
     session.clear()
     return jsonify({"ok": True})
+
+
+# ── Users (admin only) ──────────────────────────────────────────────────────
+
+@app.route("/api/users")
+@require_role("admin")
+def api_list_users():
+    return jsonify(db.list_users())
+
+
+@app.route("/api/users", methods=["POST"])
+@require_role("admin")
+def api_create_user():
+    body = request.get_json(silent=True) or {}
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    role = body.get("role", "operator")
+    if not username or not password:
+        return jsonify({"error": "username and password are required"}), 400
+    if len(password) < 8:
+        return jsonify({"error": "password must be at least 8 characters"}), 400
+    if role not in db.ROLES:
+        return jsonify({"error": f"role must be one of {db.ROLES}"}), 400
+    if db.get_user_by_username(username):
+        return jsonify({"error": "username already exists"}), 409
+    uid = db.create_user(username, password, role)
+    db.log_action(None, "user_created", f"'{username}' ({role})", triggered_by=current_user())
+    return jsonify({"success": True, "id": uid}), 201
+
+
+@app.route("/api/users/<int:user_id>", methods=["DELETE"])
+@require_role("admin")
+def api_delete_user(user_id):
+    target = db.get_user(user_id)
+    if not target:
+        return jsonify({"error": "User not found"}), 404
+    if target["id"] == session.get("user_id"):
+        return jsonify({"error": "Cannot delete your own account while logged in as it"}), 400
+    if target["role"] == "admin" and db.count_admins() <= 1:
+        return jsonify({"error": "Cannot delete the last admin account"}), 400
+    db.delete_user(user_id)
+    db.log_action(None, "user_deleted", f"'{target['username']}'", triggered_by=current_user())
+    return jsonify({"success": True})
+
+
+@app.route("/api/users/<int:user_id>/role", methods=["POST"])
+@require_role("admin")
+def api_set_user_role(user_id):
+    target = db.get_user(user_id)
+    if not target:
+        return jsonify({"error": "User not found"}), 404
+    role = (request.get_json(silent=True) or {}).get("role")
+    if role not in db.ROLES:
+        return jsonify({"error": f"role must be one of {db.ROLES}"}), 400
+    if target["role"] == "admin" and role != "admin" and db.count_admins() <= 1:
+        return jsonify({"error": "Cannot demote the last admin account"}), 400
+    db.set_user_role(user_id, role)
+    db.log_action(None, "user_role_changed", f"'{target['username']}' -> {role}", triggered_by=current_user())
+    return jsonify({"success": True})
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
@@ -282,7 +370,7 @@ def get_products():
 
 
 @app.route("/api/products", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def add_product():
     body = request.get_json(silent=True) or {}
     pid  = (body.get("product_id") or "").strip().lower().replace(" ", "-")
@@ -305,7 +393,7 @@ def add_product():
 
 
 @app.route("/api/products/<product_id>", methods=["DELETE"])
-@api_login_required
+@require_role("admin")
 def remove_product(product_id):
     if not db.get_product(product_id):
         return jsonify({"error": "Product not found"}), 404
@@ -314,26 +402,26 @@ def remove_product(product_id):
 
 
 @app.route("/api/products/<product_id>/quarantine", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def quarantine_product(product_id):
     p = db.get_product(product_id)
     if not p:
         return jsonify({"error": "Product not found"}), 404
     db.set_product_quarantined(product_id, True)
-    db.log_action(product_id, "quarantine_product", "Manual quarantine by operator", triggered_by="operator")
+    db.log_action(product_id, "quarantine_product", f"Manual quarantine by {current_user()}", triggered_by=current_user())
     _broadcast({"type": "product_update", "product_id": product_id})
     return jsonify({"success": True})
 
 
 @app.route("/api/products/<product_id>/unquarantine", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def unquarantine_product(product_id):
     p = db.get_product(product_id)
     if not p:
         return jsonify({"error": "Product not found"}), 404
     db.set_product_quarantined(product_id, False)
     db.set_deploy_blocked(product_id, False)
-    db.log_action(product_id, "unquarantine_product", "Manual unquarantine by operator", triggered_by="operator")
+    db.log_action(product_id, "unquarantine_product", f"Manual unquarantine by {current_user()}", triggered_by=current_user())
     _broadcast({"type": "product_update", "product_id": product_id})
     return jsonify({"success": True})
 
@@ -390,14 +478,14 @@ def get_findings():
 
 
 @app.route("/api/findings/<int:finding_id>/resolve", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def resolve_finding(finding_id):
     db.resolve_finding(finding_id)
     return jsonify({"success": True})
 
 
 @app.route("/api/findings/<int:finding_id>/triage", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def triage_finding(finding_id):
     """On-demand AI triage for one finding — the manual counterpart to the
     automatic triage that runs when a policy's slack_notify action fires."""
@@ -546,7 +634,7 @@ def get_policies():
 
 
 @app.route("/api/policies", methods=["POST"])
-@api_login_required
+@require_role("admin")
 def add_policy():
     body = request.get_json(silent=True) or {}
     name = (body.get("name") or "").strip()
@@ -563,7 +651,7 @@ def add_policy():
 
 
 @app.route("/api/policies/<int:policy_id>", methods=["DELETE"])
-@api_login_required
+@require_role("admin")
 def delete_policy(policy_id):
     db.delete_policy(policy_id)
     return jsonify({"success": True})
@@ -628,7 +716,7 @@ def api_report_file(name):
 # ── URL scanning ──────────────────────────────────────────────────────────────
 
 @app.route("/api/scan", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def api_scan():
     """Passively scan a URL and file the findings against a product."""
     import web_scanner
@@ -757,7 +845,11 @@ def _ticker():
 _nvd_sync_state = {"running": False, "last_synced": None, "last_count": None}
 
 
-def _run_nvd_sync():
+def _run_nvd_sync(triggered_by: str):
+    # Runs in a background thread — Flask's `session` is request-scoped and
+    # unavailable here, so the username must be captured by the caller
+    # (inside the request) and passed in, not read from session in this
+    # function the way every other action's triggered_by is.
     from agents import nvd_sync
     _nvd_sync_state["running"] = True
     try:
@@ -773,23 +865,23 @@ def _run_nvd_sync():
         _nvd_sync_state["last_count"] = end_count
         db.log_action(None, "threat_intel_sync",
                       f"NVD sync complete: {end_count} CVEs cached ({end_count - start_count} new)",
-                      triggered_by="operator")
+                      triggered_by=triggered_by)
     except Exception as e:
         logger.error("[threat-intel] sync failed: %s", e)
-        db.log_action(None, "threat_intel_sync_failed", str(e), triggered_by="operator")
+        db.log_action(None, "threat_intel_sync_failed", str(e), triggered_by=triggered_by)
     finally:
         _nvd_sync_state["running"] = False
 
 
 @app.route("/api/threat-intel/sync", methods=["POST"])
-@api_login_required
+@require_role("operator")
 def api_threat_intel_sync():
     """Kick off an NVD CVE sync in the background. This is genuinely slow —
     NVD's free tier rate-limits to one request per ~6s, and sync_known_packages
     covers 10 packages — so it runs off-thread and the caller polls status."""
     if _nvd_sync_state["running"]:
         return jsonify({"error": "A sync is already running"}), 409
-    threading.Thread(target=_run_nvd_sync, daemon=True).start()
+    threading.Thread(target=_run_nvd_sync, args=(current_user(),), daemon=True).start()
     return jsonify({"success": True, "status": "started"}), 202
 
 
@@ -818,7 +910,20 @@ def _seed_demo_products():
 
 # ── Startup ───────────────────────────────────────────────────────────────────
 
+def _bootstrap_admin():
+    """Create the first user account from DASH_USER/DASH_PASS if the users
+    table is empty. Runs every startup but is a no-op once any user exists
+    — this is a one-time bootstrap, not a way to reset the admin password by
+    restarting the process (that would make every account permanently only
+    as strong as whoever can restart the server)."""
+    if db.list_users():
+        return
+    db.create_user(DASH_USER or "admin", DASH_PASS or "admin", role="admin")
+    logger.info("Bootstrapped first admin user: %s", DASH_USER or "admin")
+
+
 db.init_db()
+_bootstrap_admin()
 policy_engine.seed_default_policies()
 if DEMO_MODE:
     _seed_demo_products()
