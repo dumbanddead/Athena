@@ -597,7 +597,8 @@ def api_reports_list():
 def api_report_file(name):
     if "/" in name or "\\" in name or not name.endswith(".html"):
         return jsonify({"error": "invalid name"}), 400
-    return send_from_directory(report.REPORT_DIR, name)
+    as_attachment = request.args.get("download") == "1"
+    return send_from_directory(report.REPORT_DIR, name, as_attachment=as_attachment)
 
 
 # ── URL scanning ──────────────────────────────────────────────────────────────

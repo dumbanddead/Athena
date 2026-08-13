@@ -190,13 +190,25 @@ match (AND logic); a `_gte` suffix compares numerically.
 ```
 
 **Matchable fields** — `finding.severity`, `finding.source`, `finding.cvss`,
-`product.environment`, `product.risk_score`, `product.quarantined`.
+`product.environment`, `product.risk_score`, `product.quarantined`. Any field
+takes a `_gte` suffix for a numeric ≥ comparison — except
+`finding.severity_gte`, which compares *ordinally*
+(`low < medium < high < critical`) rather than numerically, so
+`"finding.severity_gte": "high"` matches both high and critical in one rule.
 
 **Actions** — `quarantine_product`, `block_deploy`, `slack_notify`,
 `open_github_issue`.
 
-Three policies are seeded on first run: quarantine on critical production CVEs,
-block deploys on secret leaks, and notify on critical SAST findings.
+Six policies ship by default, added idempotently by name — a database that
+already has policies still gets any new default it's missing on next
+startup, it isn't a first-run-only seed:
+
+1. Critical CVE in production → quarantine + notify
+2. Secret leak detected → block deploy + notify + GitHub issue
+3. Critical SAST finding in production → notify + GitHub issue
+4. Any high-or-worse finding in production → notify
+5. Auth anomaly in production → quarantine + notify
+6. Product risk crosses 75 in production → block deploy + notify
 
 ### Enforcement
 
@@ -391,6 +403,7 @@ Athena/
 ├── risk_scorer.py        Risk formula
 ├── policy_engine.py      Condition matching and actions
 ├── report.py             HTML report generator
+├── ai_triage.py          Optional AI finding summaries (OpenRouter)
 ├── agents/
 │   ├── agent_auth.py     Shared HMAC signing
 │   ├── product_sim.py    Demo event generator
@@ -398,8 +411,14 @@ Athena/
 ├── frontend/dist/        Dashboard UI (no build step)
 ├── brand/                Logo mark
 ├── templates/            Server-rendered login fallback
+├── docs/
+│   ├── security-protocol.md   Auth, SSRF, policy evaluation — mechanism by mechanism
+│   └── whitepaper.html        Standalone technical overview
 ├── data/                 SQLite database
-└── reports/              Generated reports
+├── reports/              Generated reports
+├── SECURITY.md           Vulnerability disclosure for Athena itself
+├── CHANGELOG.md
+└── LICENSE               MIT
 ```
 
 Dependencies: **Flask only.** Everything else is standard library —
@@ -413,9 +432,11 @@ library is needed and behaviour is identical across operating systems.
 Each module carries a self-test — no framework, no fixtures.
 
 ```bash
-python web_scanner.py                     # URL parsing, DNS logic (network stubbed)
+python web_scanner.py                     # URL parsing, DNS logic, SSRF guard (network stubbed)
 python risk_scorer.py                     # scoring maths
 python report.py                          # rendering and HTML escaping
+python ai_triage.py                       # stub path when no API key (no network call)
+python policy_engine.py                   # condition matching, incl. ordinal severity_gte
 python -c "import db; db._dedup_selftest()"   # NULL-safe deduplication
 ```
 
@@ -425,6 +446,11 @@ Each guards a bug that actually occurred:
 - Medium and low findings scored zero, so a product with dozens of them read as clean.
 - Deduplication compared `line_num = 0` against `NULL`; since `NULL = 0` is never
   true in SQL, every re-scan duplicated every finding.
+- DNS checks ran against bare IP addresses, reporting SPF/DMARC/CAA "absent"
+  for targets where those concepts don't apply.
+- A risk-threshold policy evaluated against a stale score: `/api/scan`
+  recomputed risk once *after* its finding loop, but evaluated policies
+  *inside* it — fixed by recomputing before each evaluation, not after all of them.
 
 ---
 

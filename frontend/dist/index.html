@@ -1005,6 +1005,10 @@ async function pageReports(){
         </select>
       </div>
       <button class="btn btn-ghost" onclick="openReport()">Preview</button>
+      <button class="btn btn-ghost" onclick="downloadReport()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Download
+      </button>
       <button class="btn btn-primary" onclick="saveReport()">Generate &amp; Save</button>
     </div>
   </div>
@@ -1018,7 +1022,10 @@ async function pageReports(){
           <td class="mono" style="font-family:ui-monospace,monospace;font-size:11.5px">${esc(r.name)}</td>
           <td style="color:var(--text3);font-size:11.5px">${relTime(r.created)}</td>
           <td style="font-variant-numeric:tabular-nums;font-size:11.5px">${(r.size/1024).toFixed(1)} KB</td>
-          <td><a class="btn btn-xs btn-ghost" href="/api/reports/${encodeURIComponent(r.name)}" target="_blank">Open</a></td>
+          <td style="white-space:nowrap">
+            <a class="btn btn-xs btn-ghost" href="/api/reports/${encodeURIComponent(r.name)}" target="_blank">Open</a>
+            <a class="btn btn-xs btn-ghost" style="margin-left:4px" href="/api/reports/${encodeURIComponent(r.name)}?download=1">Download</a>
+          </td>
         </tr>`).join('') : `<tr><td colspan="4"><div class="empty-state"><p>No reports generated yet</p></div></td></tr>`}
       </tbody>
     </table></div>
@@ -1028,6 +1035,12 @@ async function pageReports(){
 function openReport(){
   const s = $('rep-scope').value;
   window.open('/api/report' + (s?'?product_id='+encodeURIComponent(s):''), '_blank');
+}
+
+function downloadReport(){
+  const s = $('rep-scope').value;
+  const qs = s ? `?product_id=${encodeURIComponent(s)}&download=1` : '?download=1';
+  window.open('/api/report' + qs, '_blank');
 }
 
 async function saveReport(){
