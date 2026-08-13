@@ -169,6 +169,30 @@ def upsert_product(product_id, name, repo_url=None, language="python",
                 language=excluded.language, team=excluded.team,
                 environment=excluded.environment
         """, (product_id, name, repo_url, language, team, environment, now))
+    _save_product_dir(product_id, name=name, repo_url=repo_url,
+                      language=language, team=team, environment=environment,
+                      created_at=now)
+
+
+def product_dir(product_id: str) -> str:
+    """Per-product directory: data/products/<id>/, holding this product's
+    own info.json and report archive. Every product gets one automatically
+    the moment it's registered — this is the one place that path is built,
+    so it can't drift between callers."""
+    d = os.path.join(DATA_DIR, "products", product_id)
+    os.makedirs(os.path.join(d, "reports"), exist_ok=True)
+    return d
+
+
+def _save_product_dir(product_id, **fields):
+    """Write/refresh info.json in the product's own directory. Runs on every
+    upsert_product() call, so the on-disk URL/name/environment record never
+    goes stale relative to the database — same source of truth, two views."""
+    import json
+    d = product_dir(product_id)
+    info = {"product_id": product_id, **fields}
+    with open(os.path.join(d, "info.json"), "w", encoding="utf-8") as fh:
+        json.dump(info, fh, indent=2, default=str)
 
 
 def delete_product(product_id):
@@ -289,6 +313,37 @@ def _dedup_selftest():
         print("db dedup selftest OK")
     finally:
         delete_product("dedup-probe")
+
+
+def _product_dir_selftest():
+    """Every registered product must get a real directory with a live
+    info.json — this is what 'save automatically' actually means, so it
+    has to be verified against the real filesystem, not assumed from the
+    upsert_product() code path looking right."""
+    import json, shutil
+    init_db()
+    upsert_product("dir-probe", "Dir Probe", repo_url="https://example.com/",
+                   environment="staging")
+    try:
+        d = product_dir("dir-probe")
+        assert os.path.isdir(d), "product directory was not created"
+        assert os.path.isdir(os.path.join(d, "reports")), "reports/ subdir missing"
+        info_path = os.path.join(d, "info.json")
+        assert os.path.isfile(info_path), "info.json was not written"
+        with open(info_path, encoding="utf-8") as fh:
+            info = json.load(fh)
+        assert info["repo_url"] == "https://example.com/", "URL not saved to disk"
+        assert info["environment"] == "staging"
+        # A second upsert (e.g. a re-scan) must refresh info.json, not leave it stale.
+        upsert_product("dir-probe", "Dir Probe", repo_url="https://example.com/v2",
+                       environment="staging")
+        with open(info_path, encoding="utf-8") as fh:
+            info2 = json.load(fh)
+        assert info2["repo_url"] == "https://example.com/v2", "info.json did not refresh"
+        print("db product_dir selftest OK")
+    finally:
+        delete_product("dir-probe")
+        shutil.rmtree(product_dir("dir-probe"), ignore_errors=True)
 
 
 # ── Agent events ──────────────────────────────────────────────────────────────

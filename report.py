@@ -291,13 +291,28 @@ footer{{padding:20px 40px;background:#f6f8fa;font-size:11px;color:#8595A6}}
 
 
 def save(product_id=None) -> str:
-    """Generate the report and write it to reports/. Returns the file path."""
+    """Generate the report and write it to reports/. Returns the file path.
+
+    When scoped to one product, a copy also lands in that product's own
+    directory (db.product_dir()/reports/) — its private archive, separate
+    from the shared listing everyone's reports pass through. The shared copy
+    stays the source /api/reports lists from, so existing links keep working;
+    this is additive, not a move.
+    """
     os.makedirs(REPORT_DIR, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     name = f"athena-report-{product_id or 'all'}-{stamp}.html"
     path = os.path.join(REPORT_DIR, name)
+    html = build_html(product_id)
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(build_html(product_id))
+        fh.write(html)
+
+    if product_id:
+        import db
+        product_copy = os.path.join(db.product_dir(product_id), "reports", name)
+        with open(product_copy, "w", encoding="utf-8") as fh:
+            fh.write(html)
+
     return path
 
 

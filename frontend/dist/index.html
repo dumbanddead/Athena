@@ -819,32 +819,42 @@ class Spring{
   }
 }
 
+// Damping computed from a target ratio rather than a flat number — a flat
+// damping under-damps a heavier mass (that's what made panels visibly
+// overshoot and bounce). 0.88 is close enough to critical (1.0) that motion
+// reads as a firm, weighted settle rather than a wobble, while still being
+// distinguishably springy from a linear ease.
+const criticalDamping = (stiffness, mass) => 2 * Math.sqrt(stiffness * mass);
+
 function applyPhysics(root){
-  // Mount-in pop, staggered per card. Mass scales with how much visual
-  // weight the element carries: panels (heaviest, most screen real estate)
-  // overshoot and settle slowest; stat tiles are lighter and snappier;
-  // feature cards lightest of the three. Buttons are handled separately
-  // below with far less mass again — a press should feel instant.
+  // Mount-in pop, staggered per card. Mass still scales with visual weight
+  // (panels heaviest/slowest, feature cards lightest/snappiest) — but now
+  // every mass gets damping proportional to it, so "heavier" reads as
+  // "settles slower," never as "bounces more."
   const cards = root.querySelectorAll('.kpi, .panel, .feat');
+  const RATIO = 0.88;
   cards.forEach((c, i) => {
     c.classList.add('spring','rainbow-trace');
     const mass = c.classList.contains('panel') ? 2.6 : c.classList.contains('kpi') ? 1.4 : 1.1;
-    const sp = new Spring({stiffness:280, damping:24, mass});
+    const stiffness = 260;
+    const sp = new Spring({stiffness, damping: criticalDamping(stiffness, mass) * RATIO, mass});
     sp.jumpTo(0);
     setTimeout(() => {
       sp.to(1, t => {
-        c.style.setProperty('--sy', ((1-t)*16).toFixed(2)+'px');
-        c.style.setProperty('--sscale', (0.94+0.06*t).toFixed(4));
+        c.style.setProperty('--sy', ((1-t)*8).toFixed(2)+'px');
+        c.style.setProperty('--sscale', (0.97+0.03*t).toFixed(4));
       });
     }, i*18);
   });
 
-  // Button press: a light, stiff spring — squeeze on press, spring back on release.
+  // Button press: light and stiff, damping computed the same way — a quick,
+  // firm squeeze with no springy wobble on release.
   root.querySelectorAll('.btn').forEach(b => {
     b.classList.add('spring');
-    const sp = new Spring({stiffness:520, damping:20, mass:0.6});
+    const stiffness = 480, mass = 0.6;
+    const sp = new Spring({stiffness, damping: criticalDamping(stiffness, mass) * RATIO, mass});
     sp.jumpTo(1);
-    b.addEventListener('mousedown', () => sp.to(0.9, v => b.style.setProperty('--sscale', v.toFixed(4))));
+    b.addEventListener('mousedown', () => sp.to(0.95, v => b.style.setProperty('--sscale', v.toFixed(4))));
     const release = () => sp.to(1, v => b.style.setProperty('--sscale', v.toFixed(4)));
     b.addEventListener('mouseup', release);
     b.addEventListener('mouseleave', release);
