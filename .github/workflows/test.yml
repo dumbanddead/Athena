@@ -23,14 +23,22 @@ jobs:
       - name: web_scanner.py — URL parsing, DNS logic, SSRF guard
         run: python web_scanner.py
 
-      - name: risk_scorer.py — scoring formula
+      - name: risk_scorer.py — scoring formula + breakdown
         run: python risk_scorer.py
 
       - name: report.py — HTML rendering + XSS escaping
         run: python report.py
 
-      - name: db.py — NULL-safe deduplication
-        run: python -c "import db; db._dedup_selftest()"
+      - name: ai_triage.py — stub path when no API key
+        run: python ai_triage.py
+
+      - name: policy_engine.py — condition matching, ordinal severity, webhook actions
+        run: python policy_engine.py
+
+      - name: db.py — NULL-safe dedup + per-product directories
+        run: |
+          python -c "import db; db._dedup_selftest()"
+          python -c "import db; db._product_dir_selftest()"
 
       - name: dashboard.py — app boots in DEMO_MODE and answers /health
         env:
@@ -38,8 +46,12 @@ jobs:
         run: |
           python dashboard.py &
           for i in $(seq 1 10); do
-            curl -sf http://127.0.0.1:5050/health && exit 0
+            curl -sf http://127.0.0.1:5050/health && break
             sleep 1
           done
-          echo "dashboard.py never became healthy" >&2
-          exit 1
+          curl -sf http://127.0.0.1:5050/health || { echo "dashboard.py never became healthy" >&2; exit 1; }
+
+      - name: security_selftest.py — Athena verifying its own hardening
+        env:
+          DEMO_MODE: "1"
+        run: python security_selftest.py

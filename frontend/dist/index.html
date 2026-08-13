@@ -40,7 +40,30 @@
 /* ── Body & layout ───────────────────────────────────────────────────────── */
 html,body{height:100%;background:var(--bg)}
 body{display:flex;font-family:system-ui,-apple-system,sans-serif;color:var(--text);
-  font-size:14px;line-height:1.5;overflow:hidden}
+  font-size:14px;line-height:1.5;overflow:hidden;position:relative}
+
+/* ── Ambient scanline + grid texture ─────────────────────────────────────
+   Two fixed, pointer-events:none overlays behind everything: a faint
+   repeating-gradient scanline (the CRT/SOC-monitor cue) and an even fainter
+   grid. Both stay under 3% opacity deliberately — "cyber" without fighting
+   legibility. Skipped for reduced-motion since the scanline drifts. */
+body::before{
+  content:''; position:fixed; inset:0; z-index:0; pointer-events:none;
+  background-image:repeating-linear-gradient(0deg,
+    #4FA89406 0px, #4FA89406 1px, transparent 1px, transparent 3px);
+  animation:scanline-drift 9s linear infinite;
+}
+body::after{
+  content:''; position:fixed; inset:0; z-index:0; pointer-events:none;
+  background-image:
+    linear-gradient(#4FA89408 1px,transparent 1px),
+    linear-gradient(90deg,#4FA89408 1px,transparent 1px);
+  background-size:38px 38px;
+  mask-image:radial-gradient(ellipse 80% 60% at 20% 0%,#000 0%,transparent 70%);
+}
+@keyframes scanline-drift{ from{background-position-y:0} to{background-position-y:120px} }
+@media (prefers-reduced-motion:reduce){ body::before{ animation:none } }
+#sidebar,#main{position:relative;z-index:1}
 
 /* ── Sidebar ─────────────────────────────────────────────────────────────── */
 #sidebar{
@@ -202,9 +225,11 @@ tbody tr:hover td{background:#ffffff04}
 }
 .badge::before{content:'';width:5px;height:5px;border-radius:50%;flex-shrink:0}
 .badge.crit{background:#E5484D18;color:#F0908F;border:1px solid #E5484D30}
-.badge.crit::before{background:#E5484D}
+.badge.crit::before{background:#E5484D;box-shadow:0 0 6px 1px #E5484D;animation:sev-pulse 1.8s ease-in-out infinite}
 .badge.high{background:#F76B1518;color:#FBA36A;border:1px solid #F76B1530}
-.badge.high::before{background:#F76B15}
+.badge.high::before{background:#F76B15;box-shadow:0 0 5px 1px #F76B15}
+@keyframes sev-pulse{0%,100%{opacity:1}50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){ .badge.crit::before{animation:none} }
 .badge.medium,.badge.med{background:#E0A82E18;color:#EFC05C;border:1px solid #E0A82E30}
 .badge.medium::before,.badge.med::before{background:#E0A82E}
 .badge.low{background:#6FBFAC18;color:#6FBFAC;border:1px solid #6FBFAC30}
@@ -1546,7 +1571,8 @@ function showAddPolicy(){
     <div class="modal-field"><label>Actions JSON</label>
       <textarea id="p-acts" placeholder='["block_deploy","slack_notify"]'></textarea></div>
     <div style="padding:10px 12px;background:#4FA89408;border:1px solid #4FA89415;border-radius:7px;font-size:11px;color:var(--text3);line-height:1.6">
-      <strong style="color:var(--accent)">Available actions:</strong> quarantine_product, block_deploy, slack_notify, open_github_issue
+      <strong style="color:var(--accent)">Available actions:</strong> quarantine_product, block_deploy, slack_notify, open_github_issue<br>
+      <strong style="color:var(--accent)">Custom webhook:</strong> <code style="font-family:ui-monospace,monospace;font-size:10.5px">{"type":"webhook","url":"https://your-endpoint"}</code> — wire PagerDuty, Teams, Discord, or your own endpoint per policy
     </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>

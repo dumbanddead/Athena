@@ -15,8 +15,16 @@ Condition JSON shape:
 Action JSON shape:
   ["quarantine_product", "slack_notify", "open_github_issue", "block_deploy"]
 
+  Actions needing a per-policy parameter (currently just "webhook") take a
+  dict instead of a plain string:
+  ["quarantine_product", {"type": "webhook", "url": "https://example.com/hook"}]
+  This is how a customer wires PagerDuty, Teams, Discord, or their own
+  endpoint per-policy — not locked to one global URL the way Slack/GitHub are.
+
 Integrations that require external services are stubbed when credentials
-are absent — they log the intent but make no outbound call.
+are absent — they log the intent but make no outbound call. A webhook has no
+"absent credential" case (the URL is the policy's own config), so it always
+attempts the real call and logs success or failure, never a stub.
 """
 
 import json
@@ -166,12 +174,54 @@ def _open_github_issue(product_id, finding, product):
         logger.error("[policy] GitHub issue creation failed: %s", e)
 
 
+def _webhook(product_id, finding, product, url):
+    """Generic outbound webhook — the customer's own PagerDuty/Teams/Discord/
+    internal endpoint, not locked to Slack or GitHub. The URL is set by
+    whoever configured the policy (an authenticated dashboard user), not by
+    request input, so this doesn't need the SSRF guard /api/scan has for
+    anonymous-adjacent, user-supplied scan targets — but it's still an
+    outbound POST of finding data, so failures are logged, never raised."""
+    payload = {
+        "event": "athena.finding",
+        "product_id": product_id,
+        "product_name": product.get("name"),
+        "environment": product.get("environment"),
+        "risk_score": product.get("risk_score"),
+        "finding": {
+            "id": finding.get("id"), "source": finding.get("source"),
+            "severity": finding.get("severity"), "title": finding.get("title"),
+            "cvss": finding.get("cvss"), "cve_id": finding.get("cve_id"),
+        },
+    }
+    try:
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(url, data=data,
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=8)
+        db.log_action(product_id, "webhook", f"Posted to {url}: {finding['title']}")
+    except Exception as e:
+        logger.error("[policy] webhook to %s failed: %s", url, e)
+        db.log_action(product_id, "webhook_failed", f"{url}: {e}")
+
+
 _ACTION_MAP = {
     "quarantine_product": _quarantine_product,
     "block_deploy":       _block_deploy,
     "slack_notify":       _slack_notify,
     "open_github_issue":  _open_github_issue,
+    "webhook":            _webhook,
 }
+
+
+def _normalize_action(action):
+    """Plain string ("slack_notify") or a parameterized dict
+    ({"type": "webhook", "url": "..."}) — dict actions carry their own
+    per-policy config instead of reading one global env var. Returns
+    (action_name, params) either way, so the dispatch loop never has to
+    branch on the shape itself."""
+    if isinstance(action, dict):
+        return action.get("type"), action
+    return action, {}
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -195,16 +245,24 @@ def evaluate(finding: dict):
             continue
         logger.info("[policy] '%s' matched finding %s — running %s",
                     policy["name"], finding.get("id"), actions)
-        for action_name in actions:
+        for action in actions:
+            action_name, params = _normalize_action(action)
             handler = _ACTION_MAP.get(action_name)
-            if handler:
-                try:
-                    if action_name in ("slack_notify", "open_github_issue"):
-                        handler(finding["product_id"], finding, product)
-                    else:
-                        handler(finding["product_id"], finding)
-                except Exception as e:
-                    logger.error("[policy] action %s failed: %s", action_name, e)
+            if not handler:
+                continue
+            try:
+                if action_name == "webhook":
+                    url = params.get("url")
+                    if not url:
+                        logger.warning("[policy] webhook action missing 'url' in policy '%s'", policy["name"])
+                        continue
+                    handler(finding["product_id"], finding, product, url)
+                elif action_name in ("slack_notify", "open_github_issue"):
+                    handler(finding["product_id"], finding, product)
+                else:
+                    handler(finding["product_id"], finding)
+            except Exception as e:
+                logger.error("[policy] action %s failed: %s", action_name, e)
 
 
 _DEFAULT_POLICIES = [
@@ -317,6 +375,16 @@ def _selftest():
     # by name, so a collision would silently drop one policy at seed time.
     names = [d["name"] for d in _DEFAULT_POLICIES]
     assert len(names) == len(set(names)), "duplicate default policy name"
+
+    # Webhook action normalization — the parameterized-action shape.
+    assert _normalize_action("slack_notify") == ("slack_notify", {})
+    name, params = _normalize_action({"type": "webhook", "url": "https://x/hook"})
+    assert name == "webhook" and params["url"] == "https://x/hook"
+    # A dict action with no "type" must not crash the lookup — it should
+    # just fail to match any handler, same as an unrecognized string would.
+    name, _ = _normalize_action({"url": "https://x/hook"})
+    assert name is None and _ACTION_MAP.get(name) is None
+    assert "webhook" in _ACTION_MAP
 
     print("policy_engine selftest OK")
 
