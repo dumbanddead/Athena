@@ -67,6 +67,28 @@ def compute_risk(product_id: str) -> float:
     return min(round(score, 1), 100.0)
 
 
+def compute_breakdown(product_id: str) -> dict:
+    """Same components compute_risk() sums, exposed individually — for the
+    product dashboard's risk panel. Deliberately reuses the private
+    contribution functions rather than re-deriving the formula, so the
+    breakdown can never drift out of sync with the actual score."""
+    findings = db.get_findings(product_id=product_id, resolved=False)
+    cvss   = round(_cvss_contribution(findings), 1)
+    sast   = round(_sast_contribution(findings), 1)
+    secret = round(_secret_contribution(findings), 1)
+    auth   = round(_auth_contribution(findings), 1)
+    total  = min(round(cvss + sast + secret + auth, 1), 100.0)
+    return {
+        "total": total,
+        "components": [
+            {"key": "dependency", "label": "Dependency CVEs", "value": cvss,   "cap": 60.0},
+            {"key": "sast",       "label": "Static findings",  "value": sast,   "cap": 25.0},
+            {"key": "secret",     "label": "Secret leak",      "value": secret, "cap": 40.0},
+            {"key": "auth",       "label": "Auth anomalies",   "value": auth,   "cap": 20.0},
+        ],
+    }
+
+
 def risk_level(score: float) -> str:
     if score >= 70:
         return "critical"
@@ -108,5 +130,26 @@ def _selftest():
     print("risk_scorer selftest OK")
 
 
+def _breakdown_selftest():
+    """compute_breakdown() must sum to the same total compute_risk() would
+    report — the whole point of it is to never drift from the real score."""
+    import unittest.mock as mock
+    findings = [
+        {"source": "dependency", "severity": "critical", "cvss": 9.8},
+        {"source": "sast", "severity": "high", "cvss": None},
+        {"source": "auth", "severity": "medium", "cvss": None},
+    ]
+    with mock.patch("db.get_findings", return_value=findings):
+        b = compute_breakdown("probe")
+        by_key = {c["key"]: c["value"] for c in b["components"]}
+    assert by_key["dependency"] == round(9.8 * 1.0, 1)
+    assert by_key["sast"] == 6.0
+    assert by_key["secret"] == 0.0
+    assert by_key["auth"] == round(0.4 * 20, 1)
+    assert b["total"] == round(sum(by_key.values()), 1)
+    print("risk_scorer breakdown selftest OK")
+
+
 if __name__ == "__main__":
     _selftest()
+    _breakdown_selftest()

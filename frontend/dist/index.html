@@ -364,6 +364,47 @@ tbody tr:hover td{background:#ffffff04}
 ::-webkit-scrollbar{width:5px;height:5px}
 ::-webkit-scrollbar-track{background:transparent}
 ::-webkit-scrollbar-thumb{background:var(--border2);border-radius:3px}
+
+/* ── Product dashboard: hero header ─────────────────────────────────────── */
+.pd-back{display:inline-flex;align-items:center;gap:6px;color:var(--text3);
+  font-size:12px;margin-bottom:14px;cursor:pointer;background:none;border:none}
+.pd-back:hover{color:var(--accent)}
+.pd-hero{
+  display:grid;grid-template-columns:auto 1fr auto;gap:26px;align-items:center;
+  background:linear-gradient(135deg,var(--card) 0%,var(--card2) 100%);
+  border:1px solid var(--border);border-radius:12px;padding:24px 28px;margin-bottom:20px;
+}
+.pd-ring{width:96px;height:96px;border-radius:50%;flex-shrink:0;
+  display:flex;align-items:center;justify-content:center;position:relative}
+.pd-ring .pd-ring-inner{width:76px;height:76px;border-radius:50%;background:var(--card);
+  display:flex;flex-direction:column;align-items:center;justify-content:center}
+.pd-ring .pd-ring-num{font-size:22px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1}
+.pd-ring .pd-ring-lbl{font-size:8.5px;color:var(--text3);text-transform:uppercase;letter-spacing:.5px;margin-top:2px}
+.pd-title h2{font-size:20px;font-weight:700;color:var(--text)}
+.pd-title .pid{font-size:12px;margin-top:4px}
+.pd-title .pd-badges{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.pd-actions{display:flex;flex-direction:column;gap:8px;min-width:150px}
+
+/* ── Risk breakdown: segmented bar, distinct from the list-style panels ──── */
+.pd-breakdown{display:flex;flex-direction:column;gap:14px;padding:20px}
+.pd-seg-row{display:grid;grid-template-columns:140px 1fr 70px;align-items:center;gap:12px}
+.pd-seg-label{font-size:12px;color:var(--text2)}
+.pd-seg-track{height:10px;background:var(--surface);border-radius:5px;overflow:hidden;position:relative}
+.pd-seg-fill{height:100%;border-radius:5px;transition:width .5s cubic-bezier(.2,.8,.2,1)}
+.pd-seg-val{font-size:12px;font-variant-numeric:tabular-nums;text-align:right;color:var(--text3)}
+.pd-seg-val b{color:var(--text)}
+
+/* ── Action-log timeline: dot + rail, distinct from the tables ──────────── */
+.pd-timeline{padding:18px 22px;position:relative}
+.pd-timeline::before{content:'';position:absolute;left:31px;top:22px;bottom:22px;width:1px;background:var(--border2)}
+.pd-tl-item{display:flex;gap:14px;padding:9px 0;position:relative}
+.pd-tl-dot{width:9px;height:9px;border-radius:50%;background:var(--accent);
+  margin-top:5px;flex-shrink:0;z-index:1;box-shadow:0 0 0 3px var(--card)}
+.pd-tl-dot.stub{background:var(--text3)}
+.pd-tl-body{flex:1;min-width:0}
+.pd-tl-action{font-size:12px;font-weight:600;color:var(--text)}
+.pd-tl-detail{font-size:11.5px;color:var(--text3);margin-top:2px}
+.pd-tl-time{font-size:10.5px;color:var(--text3);white-space:nowrap;margin-top:5px}
 </style>
 </head>
 <body>
@@ -612,6 +653,12 @@ function startSSE(){
     if (d.type === 'product_update' && (currentPage === 'products' || currentPage === 'overview')) {
       renderPage(currentPage);
     }
+    // Refresh an open product dashboard only when the event is about that
+    // exact product — a finding landing on a different product shouldn't
+    // yank the view out from under whoever's reading this one.
+    if (currentPage === 'product-detail' && d.product_id === currentProductId) {
+      renderPage('product-detail');
+    }
   };
 }
 
@@ -631,9 +678,11 @@ async function updateFindingsBadge(){
 
 // ── Nav ───────────────────────────────────────────────────────────────────────
 let currentPage = 'overview';
+let currentProductId = null;
 
 function nav(page){
   currentPage = page;
+  currentProductId = null;
   document.querySelectorAll('nav a').forEach(a => {
     a.classList.toggle('active', a.dataset.page === page);
   });
@@ -641,6 +690,17 @@ function nav(page){
     scan:'Scan URL', reports:'Reports', policies:'Policies', 'action-log':'Action Log'};
   $('page-title').textContent = titles[page] || page;
   renderPage(page);
+}
+
+// Drills into one product's dedicated dashboard — distinct from the shared
+// list pages, no sidebar item highlighted since it's reached by clicking
+// into a product, not by primary navigation.
+function openProduct(pid){
+  currentPage = 'product-detail';
+  currentProductId = pid;
+  document.querySelectorAll('nav a').forEach(a => a.classList.remove('active'));
+  $('page-title').textContent = pid;
+  renderPage('product-detail');
 }
 
 async function renderPage(page){
@@ -653,6 +713,7 @@ async function renderPage(page){
     else if (page === 'reports')     el.innerHTML = await pageReports();
     else if (page === 'policies')    el.innerHTML = await pagePolicies();
     else if (page === 'action-log')  el.innerHTML = await pageActionLog();
+    else if (page === 'product-detail') el.innerHTML = await pageProductDetail(currentProductId);
   } catch(e) {
     el.innerHTML = `<div style="padding:40px;color:var(--text3);text-align:center">Failed to load — ${esc(e.message)}</div>`;
   }
@@ -716,7 +777,7 @@ async function pageOverview(){
           <thead><tr><th>Product</th><th>Env</th><th>Risk Score</th><th>Status</th></tr></thead>
           <tbody>
             ${topProducts.length ? topProducts.map(p=>`
-            <tr>
+            <tr style="cursor:pointer" onclick="openProduct('${esc(p.product_id)}')" title="Open dashboard">
               <td>
                 <div style="font-weight:600;color:var(--text);font-size:12.5px">${esc(p.name)}</div>
                 <div class="pid">${esc(p.product_id)}</div>
@@ -797,8 +858,8 @@ async function pageProducts(){
         <tbody>
           ${products.length ? products.map(p=>`
           <tr>
-            <td>
-              <div style="font-weight:600;color:var(--text)">${esc(p.name)}</div>
+            <td style="cursor:pointer" onclick="openProduct('${esc(p.product_id)}')" title="Open dashboard">
+              <div style="font-weight:600;color:var(--text)">${esc(p.name)} <span style="color:var(--accent);font-size:11px">→</span></div>
               <div class="pid">${esc(p.product_id)}</div>
               ${p.repo_url ? `<div style="font-size:10px;color:var(--text3);margin-top:2px">${esc(p.repo_url)}</div>` : ''}
             </td>
@@ -807,12 +868,131 @@ async function pageProducts(){
             <td>${riskBar(p.risk_score)}</td>
             <td>${statusBadge(p)}</td>
             <td style="white-space:nowrap">
+              <button class="btn btn-xs btn-ghost" onclick="openProduct('${esc(p.product_id)}')">Dashboard</button>
               ${p.quarantined
-                ? `<button class="btn btn-xs btn-ghost" onclick="unquarantine('${esc(p.product_id)}')">Unquarantine</button>`
-                : `<button class="btn btn-xs btn-warn" onclick="quarantine('${esc(p.product_id)}')">Quarantine</button>`}
+                ? `<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="unquarantine('${esc(p.product_id)}')">Unquarantine</button>`
+                : `<button class="btn btn-xs btn-warn" style="margin-left:4px" onclick="quarantine('${esc(p.product_id)}')">Quarantine</button>`}
               <button class="btn btn-xs btn-danger" style="margin-left:4px" onclick="delProduct('${esc(p.product_id)}')">Delete</button>
             </td>
           </tr>`).join('') : `<tr><td colspan="6"><div class="empty-state"><p>No products yet. Add one to start monitoring.</p></div></td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+// ── Product dashboard ────────────────────────────────────────────────────────
+// A dedicated view per product — distinct panel styles on purpose: a hero
+// header (not a list), a segmented risk bar (not a table), and a vertical
+// timeline (not a table either), so this reads as its own space rather than
+// another instance of the shared panel/table template used everywhere else.
+async function pageProductDetail(pid){
+  const r = await API(`/api/products/${encodeURIComponent(pid)}`);
+  if (!r.ok) {
+    return `<div class="empty-state"><p>Could not load ${esc(pid)} — it may have been deleted.</p>
+      <button class="btn btn-ghost" style="margin-top:10px" onclick="nav('products')">Back to Products</button></div>`;
+  }
+  const d = await r.json();
+  const p = d.product;
+  $('page-title').textContent = p.name;   // swap the placeholder id for the real name once known
+
+  const SEG_COLOR = {dependency:'var(--crit)', sast:'var(--purple)', secret:'var(--high)', auth:'var(--med)'};
+  const segRows = d.risk_breakdown.components.map(c => `
+    <div class="pd-seg-row">
+      <div class="pd-seg-label">${esc(c.label)}</div>
+      <div class="pd-seg-track">
+        <div class="pd-seg-fill" style="width:${Math.min(100, c.value/c.cap*100)}%;background:${SEG_COLOR[c.key]}"></div>
+      </div>
+      <div class="pd-seg-val"><b>${c.value}</b> / ${c.cap}</div>
+    </div>`).join('');
+
+  const sevCounts = d.findings_by_severity;
+  const sevChips = ['critical','high','medium','low'].map(s => `
+    <span class="badge ${s}">${sevCounts[s]||0} ${s}</span>`).join(' ');
+
+  const timeline = d.recent_actions.length ? d.recent_actions.map(a => `
+    <div class="pd-tl-item">
+      <div class="pd-tl-dot ${a.action_type.endsWith('_stub')?'stub':''}"></div>
+      <div class="pd-tl-body">
+        <div class="pd-tl-action">${esc(a.action_type.replace(/_/g,' '))}</div>
+        <div class="pd-tl-detail">${esc(a.detail||'')}</div>
+      </div>
+      <div class="pd-tl-time">${relTime(a.created_at)}</div>
+    </div>`).join('') : `<div class="empty-state"><p>No actions recorded for this product yet</p></div>`;
+
+  const findingsRes = await API(`/api/findings?product_id=${encodeURIComponent(pid)}&resolved=false`);
+  const findings = await findingsRes.json() || [];
+  const order = ['critical','high','medium','low'];
+  const sortedFindings = order.flatMap(s => findings.filter(f=>f.severity===s));
+
+  const band = d.risk_breakdown.total>=75?'crit':d.risk_breakdown.total>=50?'high':d.risk_breakdown.total>=25?'med':'ok';
+  const ringColor = {crit:'var(--crit)',high:'var(--high)',med:'var(--med)',ok:'var(--ok)'}[band];
+
+  return `
+  <button class="pd-back" onclick="nav('products')">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+    All Products
+  </button>
+
+  <div class="pd-hero">
+    <div class="pd-ring" style="background:conic-gradient(${ringColor} ${d.risk_breakdown.total*3.6}deg, var(--border) 0deg)">
+      <div class="pd-ring-inner">
+        <div class="pd-ring-num" style="color:${ringColor}">${d.risk_breakdown.total}</div>
+        <div class="pd-ring-lbl">Risk</div>
+      </div>
+    </div>
+    <div class="pd-title">
+      <h2>${esc(p.name)}</h2>
+      <div class="pid">${esc(p.product_id)}</div>
+      <div class="pd-badges">
+        ${envBadge(p.environment)}
+        ${statusBadge(p)}
+        ${sevChips}
+      </div>
+    </div>
+    <div class="pd-actions">
+      ${p.quarantined
+        ? `<button class="btn btn-ghost" onclick="unquarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)">Unquarantine</button>`
+        : `<button class="btn btn-warn" onclick="quarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)">Quarantine</button>`}
+      <a class="btn btn-ghost" href="/api/report?product_id=${encodeURIComponent(pid)}&download=1">Download Report</a>
+      <button class="btn btn-danger" onclick="delProduct('${esc(pid)}')">Delete Product</button>
+    </div>
+  </div>
+
+  <div class="panels-row panels-2col" style="margin-bottom:16px">
+    <div class="panel">
+      <div class="panel-head"><h3>Risk Breakdown</h3></div>
+      <div class="pd-breakdown">${segRows}</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h3>Recent Activity</h3><span class="count-badge">${d.recent_actions.length}</span></div>
+      <div class="pd-timeline">${timeline}</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h3>Findings for this product</h3>
+      <span class="count-badge">${findings.length} open</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Severity</th><th>Source</th><th>CVSS</th><th>Identifier</th><th>Title</th><th>Age</th><th></th></tr></thead>
+        <tbody>
+          ${sortedFindings.length ? sortedFindings.map(f=>`
+          <tr>
+            <td><span class="badge ${f.severity}">${f.severity}</span></td>
+            <td><span class="badge ${f.source}">${f.source}</span></td>
+            <td style="font-variant-numeric:tabular-nums;font-size:12px">${f.cvss||'—'}</td>
+            <td style="font-size:11px;font-family:ui-monospace,monospace">${f.cve_id?`<a href="https://nvd.nist.gov/vuln/detail/${esc(f.cve_id)}" target="_blank" style="color:var(--accent)">${esc(f.cve_id)}</a>`:'—'}</td>
+            <td style="max-width:260px">
+              <div style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.title)}</div>
+              ${f.standard_ref?`<div style="font-size:9.5px;color:var(--accent);margin-top:2px">${esc(f.standard_ref)}</div>`:''}
+              ${f.ai_summary?`<div style="font-size:10.5px;color:#B49BE8;margin-top:4px;padding:6px 8px;background:#9B7EDE12;border-radius:5px">${esc(f.ai_summary)}</div>`:''}
+            </td>
+            <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
+            <td><button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id});setTimeout(()=>openProduct('${esc(pid)}'),300)">Resolve</button></td>
+          </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state"><p>No open findings for this product</p></div></td></tr>`}
         </tbody>
       </table>
     </div>

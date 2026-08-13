@@ -338,6 +338,30 @@ def unquarantine_product(product_id):
     return jsonify({"success": True})
 
 
+@app.route("/api/products/<product_id>")
+@api_login_required
+def get_product_detail(product_id):
+    """Full detail for one product's dashboard — the record itself, its risk
+    breakdown, open-finding counts by severity, and recent audit activity.
+    Composed from existing helpers rather than a new query path, so it can
+    never disagree with what /api/products, /api/findings, and /api/action-log
+    already report for the same product."""
+    p = db.get_product(product_id)
+    if not p:
+        return jsonify({"error": "Product not found"}), 404
+    findings = db.get_findings(product_id=product_id, resolved=False)
+    by_severity = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    for f in findings:
+        by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+    return jsonify({
+        "product": p,
+        "risk_breakdown": risk_scorer.compute_breakdown(product_id),
+        "findings_by_severity": by_severity,
+        "open_finding_count": len(findings),
+        "recent_actions": db.get_action_log(product_id=product_id, limit=15),
+    })
+
+
 @app.route("/api/products/<product_id>/status")
 def product_status(product_id):
     """Public endpoint agents poll before deploying."""
