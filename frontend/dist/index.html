@@ -405,6 +405,63 @@ tbody tr:hover td{background:#ffffff04}
 .pd-tl-action{font-size:12px;font-weight:600;color:var(--text)}
 .pd-tl-detail{font-size:11.5px;color:var(--text3);margin-top:2px}
 .pd-tl-time{font-size:10.5px;color:var(--text3);white-space:nowrap;margin-top:5px}
+
+/* ── Ticker strip (tradsync-style persistent header stats) ─────────────────
+   Trading dashboards keep AUM / Day P&L pinned in the header at all times —
+   the numbers that matter are never one click away. Same pattern here with
+   Athena's own metrics: open findings, critical count, avg risk, products
+   watched. Wired to the SSE 'stats' broadcast (dashboard.py's _ticker) that
+   was already running server-side but nothing on the frontend consumed it.
+   ─────────────────────────────────────────────────────────────────────── */
+#ticker{display:flex;align-items:center;gap:22px;padding:0 20px;height:32px;
+  background:#05070A;border-bottom:1px solid var(--border);
+  font-size:11px;font-variant-numeric:tabular-nums;overflow-x:auto;flex-shrink:0}
+#ticker .t-item{display:flex;align-items:center;gap:6px;white-space:nowrap;color:var(--text3)}
+#ticker .t-item b{color:var(--text);font-weight:700;font-size:12px}
+#ticker .t-item.crit b{color:var(--crit)}
+#ticker .t-item.ok b{color:var(--ok)}
+#ticker .t-sep{width:1px;height:14px;background:var(--border2);flex-shrink:0}
+
+/* ── Spring-physics surfaces ─────────────────────────────────────────────
+   springAttach() in the script below drives --sx/--sy/--sscale per element
+   via requestAnimationFrame; this just declares the transform reads them.
+   Cards carry more simulated mass than buttons (see data-mass), so the same
+   spring constants settle a card slower and with more overshoot — a light
+   button feels snappy, a heavy panel feels like it has weight to it.
+   ─────────────────────────────────────────────────────────────────────── */
+.spring{
+  --sx:0; --sy:0; --sscale:1;
+  transform:translate(var(--sx),var(--sy)) scale(var(--sscale));
+  will-change:transform;
+}
+@media (prefers-reduced-motion:reduce){ .spring{ transform:none !important; } }
+
+/* ── Rainbow border trace on hover ────────────────────────────────────────
+   A conic-gradient sized larger than the card and rotated via an animated
+   angle custom property, masked down to a thin ring the width of the
+   border. That mask is what makes it read as a traced border rather than a
+   glowing card — only the outline is ever visible, never the fill.
+   ─────────────────────────────────────────────────────────────────────── */
+@property --trace-angle{ syntax:'<angle>'; inherits:false; initial-value:0deg; }
+
+.rainbow-trace{ position:relative; isolation:isolate; }
+.rainbow-trace::before{
+  content:''; position:absolute; inset:-1.5px; border-radius:inherit;
+  padding:1.5px;
+  background:conic-gradient(from var(--trace-angle),
+    #FF3B3B, #FF9A3B, #F5E03B, #4FE05C, #3BC7FF, #7A5CFF, #FF3BD6, #FF3B3B);
+  -webkit-mask:linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor; mask-composite:exclude;
+  opacity:0; transition:opacity .25s ease;
+  pointer-events:none; z-index:1;
+}
+.rainbow-trace:hover::before{
+  opacity:1; animation:trace-spin 2.2s linear infinite;
+}
+@keyframes trace-spin{ to{ --trace-angle:360deg; } }
+@media (prefers-reduced-motion:reduce){
+  .rainbow-trace::before{ animation:none !important; opacity:0 !important; }
+}
 </style>
 </head>
 <body>
@@ -507,6 +564,17 @@ tbody tr:hover td{background:#ffffff04}
       <div class="topbar-time" id="topbar-clock"></div>
     </div>
   </div>
+  <div id="ticker">
+    <div class="t-item" id="t-products"><span>Products</span><b>—</b></div>
+    <div class="t-sep"></div>
+    <div class="t-item" id="t-open"><span>Open findings</span><b>—</b></div>
+    <div class="t-sep"></div>
+    <div class="t-item crit" id="t-critical"><span>Critical</span><b>—</b></div>
+    <div class="t-sep"></div>
+    <div class="t-item" id="t-risk"><span>Avg risk</span><b>—</b></div>
+    <div class="t-sep"></div>
+    <div class="t-item ok" id="t-quarantined"><span>Quarantined</span><b>—</b></div>
+  </div>
   <div id="content"></div>
 </div>
 
@@ -586,6 +654,7 @@ async function checkAuth(){
       $('user-name').textContent = d.user;
       $('user-avatar').textContent = (d.user||'?')[0].toUpperCase();
       startSSE();
+      API('/api/stats').then(r => r.json()).then(updateTicker).catch(() => {});
       nav('overview');
     } else {
       $('login-overlay').style.display = 'flex';
@@ -659,7 +728,21 @@ function startSSE(){
     if (currentPage === 'product-detail' && d.product_id === currentProductId) {
       renderPage('product-detail');
     }
+    if (d.type === 'stats') {
+      // The server has broadcast this every 5s all along; nothing on the
+      // frontend consumed it until the ticker strip existed to show it.
+      updateTicker(d);
+    }
   };
+}
+
+function updateTicker(stats){
+  const set = (id, val) => { const el = $(id); if (el) el.querySelector('b').textContent = val; };
+  set('t-products',    stats.total_products ?? '—');
+  set('t-open',        stats.open_findings ?? '—');
+  set('t-critical',    stats.critical_findings ?? '—');
+  set('t-risk',        (stats.avg_risk_score ?? 0).toFixed(1));
+  set('t-quarantined', stats.quarantined ?? '—');
 }
 
 async function updateFindingsBadge(){
@@ -703,6 +786,71 @@ function openProduct(pid){
   renderPage('product-detail');
 }
 
+// ── Spring physics ────────────────────────────────────────────────────────
+// A real damped-harmonic-oscillator simulation, not a canned easing curve:
+// pos/vel/target advance each frame from stiffness, damping, and mass.
+// Mass genuinely changes the motion — a heavier object needs more force to
+// accelerate, so the same stiffness/damping settle it slower and let it
+// overshoot further, exactly like a real spring loaded with more weight.
+class Spring{
+  constructor({stiffness=210,damping=20,mass=1}={}){
+    this.stiffness=stiffness; this.damping=damping; this.mass=mass;
+    this.pos=0; this.vel=0; this.target=0; this._raf=null;
+  }
+  jumpTo(v){ this.pos=v; this.vel=0; this.target=v; }
+  to(target,onUpdate,onSettle){
+    this.target=target; this._onUpdate=onUpdate; this._onSettle=onSettle;
+    if(this._raf) return;   // already ticking — new target picked up next frame
+    let last=performance.now();
+    const step=(now)=>{
+      const dt=Math.min((now-last)/1000,0.032); last=now;   // clamp so a stalled tab doesn't jump
+      const F=-this.stiffness*(this.pos-this.target)-this.damping*this.vel;
+      this.vel += (F/this.mass)*dt;
+      this.pos += this.vel*dt;
+      this._onUpdate(this.pos);
+      if(Math.abs(this.pos-this.target)<0.001 && Math.abs(this.vel)<0.001){
+        this.pos=this.target; this._onUpdate(this.pos); this._raf=null;
+        this._onSettle && this._onSettle();
+        return;
+      }
+      this._raf=requestAnimationFrame(step);
+    };
+    this._raf=requestAnimationFrame(step);
+  }
+}
+
+function applyPhysics(root){
+  // Mount-in pop, staggered per card. Mass scales with how much visual
+  // weight the element carries: panels (heaviest, most screen real estate)
+  // overshoot and settle slowest; stat tiles are lighter and snappier;
+  // feature cards lightest of the three. Buttons are handled separately
+  // below with far less mass again — a press should feel instant.
+  const cards = root.querySelectorAll('.kpi, .panel, .feat');
+  cards.forEach((c, i) => {
+    c.classList.add('spring','rainbow-trace');
+    const mass = c.classList.contains('panel') ? 2.6 : c.classList.contains('kpi') ? 1.4 : 1.1;
+    const sp = new Spring({stiffness:280, damping:24, mass});
+    sp.jumpTo(0);
+    setTimeout(() => {
+      sp.to(1, t => {
+        c.style.setProperty('--sy', ((1-t)*16).toFixed(2)+'px');
+        c.style.setProperty('--sscale', (0.94+0.06*t).toFixed(4));
+      });
+    }, i*18);
+  });
+
+  // Button press: a light, stiff spring — squeeze on press, spring back on release.
+  root.querySelectorAll('.btn').forEach(b => {
+    b.classList.add('spring');
+    const sp = new Spring({stiffness:520, damping:20, mass:0.6});
+    sp.jumpTo(1);
+    b.addEventListener('mousedown', () => sp.to(0.9, v => b.style.setProperty('--sscale', v.toFixed(4))));
+    const release = () => sp.to(1, v => b.style.setProperty('--sscale', v.toFixed(4)));
+    b.addEventListener('mouseup', release);
+    b.addEventListener('mouseleave', release);
+  });
+}
+
 async function renderPage(page){
   const el = $('content');
   try {
@@ -714,6 +862,7 @@ async function renderPage(page){
     else if (page === 'policies')    el.innerHTML = await pagePolicies();
     else if (page === 'action-log')  el.innerHTML = await pageActionLog();
     else if (page === 'product-detail') el.innerHTML = await pageProductDetail(currentProductId);
+    applyPhysics(el);
   } catch(e) {
     el.innerHTML = `<div style="padding:40px;color:var(--text3);text-align:center">Failed to load — ${esc(e.message)}</div>`;
   }
