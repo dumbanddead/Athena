@@ -119,6 +119,14 @@ def init_db():
                     cached_at         TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS risk_history (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id  TEXT NOT NULL,
+                    risk_score  REAL NOT NULL,
+                    open_findings INTEGER,
+                    recorded_at TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS action_log (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     product_id  TEXT,
@@ -139,6 +147,7 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_findings_product ON findings(product_id);
                 CREATE INDEX IF NOT EXISTS idx_findings_resolved ON findings(resolved);
                 CREATE INDEX IF NOT EXISTS idx_agent_events_product ON agent_events(product_id);
+                CREATE INDEX IF NOT EXISTS idx_risk_history_product ON risk_history(product_id, recorded_at);
             """)
             _migrate(cur)
         _initialized = True
@@ -326,9 +335,32 @@ def set_deploy_blocked(product_id, blocked: bool):
 
 
 def update_risk_score(product_id, score):
+    now = _utcnow_iso()
     with db_cursor() as cur:
         cur.execute("UPDATE products SET risk_score = ?, last_scan = ? WHERE product_id = ?",
-                    (round(score, 1), _utcnow_iso(), product_id))
+                    (round(score, 1), now, product_id))
+        # One history row per recompute — this is the only place a score is
+        # ever written, so it's the only place that needs to remember to
+        # snapshot. Without this table, "risk over time" cannot exist no
+        # matter what the frontend does, because the old value is simply
+        # overwritten and gone.
+        cur.execute("SELECT COUNT(*) FROM findings WHERE product_id=? AND resolved=0", (product_id,))
+        open_count = cur.fetchone()[0]
+        cur.execute("""
+            INSERT INTO risk_history (product_id, risk_score, open_findings, recorded_at)
+            VALUES (?, ?, ?, ?)
+        """, (product_id, round(score, 1), open_count, now))
+
+
+def get_risk_history(product_id, limit=100):
+    with db_cursor() as cur:
+        cur.execute("""
+            SELECT risk_score, open_findings, recorded_at FROM risk_history
+            WHERE product_id = ? ORDER BY recorded_at DESC LIMIT ?
+        """, (product_id, limit))
+        rows = [dict(r) for r in cur.fetchall()]
+        rows.reverse()   # chronological for charting, not newest-first
+        return rows
 
 
 # ── Findings ──────────────────────────────────────────────────────────────────
@@ -494,6 +526,37 @@ def _users_selftest():
         print("db users selftest OK")
     finally:
         delete_user(uid)
+
+
+def _risk_history_selftest():
+    """Every update_risk_score() call must leave a new row, in chronological
+    order, with the open-finding count at that moment — this is the entire
+    data source for any trend chart, so a silent gap here means a chart
+    that quietly lies about the product's history."""
+    import time
+    init_db()
+    upsert_product("history-probe", "History Probe", environment="dev")
+    try:
+        update_risk_score("history-probe", 10.0)
+        time.sleep(0.01)
+        update_risk_score("history-probe", 25.0)
+        time.sleep(0.01)
+        update_risk_score("history-probe", 15.0)
+
+        hist = get_risk_history("history-probe")
+        assert len(hist) == 3, f"expected 3 snapshots, got {len(hist)}"
+        assert [h["risk_score"] for h in hist] == [10.0, 25.0, 15.0], \
+            "history must be chronological (oldest first), not insertion-reversed"
+        assert all("recorded_at" in h and "open_findings" in h for h in hist)
+
+        # The product's own current score must always match the LAST snapshot.
+        assert get_product("history-probe")["risk_score"] == hist[-1]["risk_score"]
+
+        print("db risk_history selftest OK")
+    finally:
+        with db_cursor() as cur:
+            cur.execute("DELETE FROM risk_history WHERE product_id = ?", ("history-probe",))
+        delete_product("history-probe")
 
 
 # ── Agent events ──────────────────────────────────────────────────────────────

@@ -546,6 +546,10 @@ tbody tr:hover td{background:#ffffff04}
       Findings
       <span class="badge-count" id="findings-count" style="display:none">0</span>
     </a>
+    <a href="#" onclick="nav('compare');return false" data-page="compare">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+      Compare
+    </a>
     <div class="nav-section" style="margin-top:8px">Assess</div>
     <a href="#" onclick="nav('scan');return false" data-page="scan">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -624,6 +628,8 @@ function esc(s){
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+function round1(n){ return Math.round(n*10)/10; }
+
 function relTime(iso){
   if (!iso) return '—';
   // Only stamp UTC when the value carries no zone at all — appending Z to a
@@ -652,6 +658,38 @@ function riskBar(score){
     <span class="risk-num" style="color:${c}">${score}</span>
     <div class="risk-track"><div class="risk-fill" style="width:${score}%;background:${c}"></div></div>
   </div>`;
+}
+
+// A real chart from real snapshots — not decorative. Empty/flat history
+// (0-1 points) renders a flat dash rather than a misleading single dot.
+function sparklineSvg(history, {width=100, height=30, color}={}){
+  if (!history || history.length < 2) {
+    return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <line x1="4" y1="${height/2}" x2="${width-4}" y2="${height/2}" stroke="var(--border2)" stroke-width="1.5" stroke-dasharray="3,3"/>
+    </svg>`;
+  }
+  const vals = history.map(h=>h.risk_score);
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const range = (max - min) || 1;
+  const pad = 3;
+  const stepX = (width - pad*2) / (vals.length - 1);
+  const c = color || riskColor(vals[vals.length-1]);
+  const pts = vals.map((v,i) => {
+    const x = pad + i*stepX;
+    const y = pad + (height - pad*2) * (1 - (v-min)/range);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const last = pts[pts.length-1].split(',');
+  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <polyline points="${pts.join(' ')}" fill="none" stroke="${c}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${last[0]}" cy="${last[1]}" r="2.2" fill="${c}"/>
+  </svg>`;
+}
+
+function trendBadge(trend){
+  if (trend > 0.5) return `<span style="color:var(--crit);font-size:11px;font-weight:700">▲ +${trend}</span>`;
+  if (trend < -0.5) return `<span style="color:var(--ok);font-size:11px;font-weight:700">▼ ${trend}</span>`;
+  return `<span style="color:var(--text3);font-size:11px">— flat</span>`;
 }
 
 function statusBadge(p){
@@ -818,7 +856,7 @@ function nav(page){
   });
   const titles = {overview:'Overview', products:'Products', findings:'Findings',
     scan:'Scan URL', reports:'Reports', policies:'Policies', 'action-log':'Action Log',
-    team:'Team'};
+    team:'Team', compare:'Compare'};
   $('page-title').textContent = titles[page] || page;
   renderPage(page);
 }
@@ -920,6 +958,7 @@ async function renderPage(page){
     else if (page === 'policies')    el.innerHTML = await pagePolicies();
     else if (page === 'action-log')  el.innerHTML = await pageActionLog();
     else if (page === 'team')        el.innerHTML = await pageTeam();
+    else if (page === 'compare')     el.innerHTML = await pageCompare();
     else if (page === 'product-detail') el.innerHTML = await pageProductDetail(currentProductId);
     applyPhysics(el);
   } catch(e) {
@@ -1135,6 +1174,21 @@ async function pageProductDetail(pid){
   const order = ['critical','high','medium','low'];
   const sortedFindings = order.flatMap(s => findings.filter(f=>f.severity===s));
 
+  const history = await API(`/api/products/${encodeURIComponent(pid)}/history`).then(r=>r.json()).catch(()=>[]);
+  const histScores = history.map(h=>h.risk_score);
+  const trendPanel = history.length >= 2 ? `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head"><h3>Risk Trend</h3><span class="count-badge">${history.length} recorded scans</span></div>
+      <div style="padding:18px 22px;display:flex;align-items:center;gap:22px">
+        <div style="flex:1">${sparklineSvg(history, {width:640, height:56})}</div>
+        <div style="display:flex;gap:22px;font-size:12px;white-space:nowrap">
+          <div><div style="color:var(--text3);font-size:10px;text-transform:uppercase">Low</div><b>${Math.min(...histScores)}</b></div>
+          <div><div style="color:var(--text3);font-size:10px;text-transform:uppercase">High</div><b>${Math.max(...histScores)}</b></div>
+          <div><div style="color:var(--text3);font-size:10px;text-transform:uppercase">Change</div>${trendBadge(round1(histScores[histScores.length-1]-histScores[0]))}</div>
+        </div>
+      </div>
+    </div>` : '';
+
   const band = d.risk_breakdown.total>=75?'crit':d.risk_breakdown.total>=50?'high':d.risk_breakdown.total>=25?'med':'ok';
   const ringColor = {crit:'var(--crit)',high:'var(--high)',med:'var(--med)',ok:'var(--ok)'}[band];
 
@@ -1169,6 +1223,8 @@ async function pageProductDetail(pid){
     </div>
   </div>
 
+  ${trendPanel}
+
   <div class="panels-row panels-2col" style="margin-bottom:16px">
     <div class="panel">
       <div class="panel-head"><h3>Risk Breakdown</h3></div>
@@ -1201,7 +1257,10 @@ async function pageProductDetail(pid){
               ${f.ai_summary?`<div style="font-size:10.5px;color:#B49BE8;margin-top:4px;padding:6px 8px;background:#9B7EDE12;border-radius:5px">${esc(f.ai_summary)}</div>`:''}
             </td>
             <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
-            <td><button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id});setTimeout(()=>openProduct('${esc(pid)}'),300)" ${roleAttr('operator')}>Resolve</button></td>
+            <td style="white-space:nowrap">
+              <button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id});setTimeout(()=>openProduct('${esc(pid)}'),300)" ${roleAttr('operator')}>Resolve</button>
+              <button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="showFindingPolicies(${f.id})">Why?</button>
+            </td>
           </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state"><p>No open findings for this product</p></div></td></tr>`}
         </tbody>
       </table>
@@ -1249,6 +1308,7 @@ async function pageFindings(){
             <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
             <td style="white-space:nowrap">
               <button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id})" ${roleAttr('operator')}>Resolve</button>
+              <button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="showFindingPolicies(${f.id})">Why?</button>
               ${!f.ai_summary?`<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="triageFinding(${f.id})" id="ai-btn-${f.id}" ${roleAttr('operator')}>AI Assess</button>`:''}
             </td>
           </tr>`).join('') : `<tr><td colspan="9"><div class="empty-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg><p>No open findings — all clear</p></div></td></tr>`}
@@ -1272,6 +1332,26 @@ async function triageFinding(id){
     toast(d.error || 'AI triage failed', 'err');
     if (btn) { btn.disabled = false; btn.textContent = 'AI Assess'; }
   }
+}
+
+// Read-only — shows which enabled policies match this finding right now,
+// and what they'd do. Real traceability between a finding and the actions
+// in the log, instead of the two looking unrelated.
+async function showFindingPolicies(id){
+  const r = await API(`/api/findings/${id}/policies`);
+  const matched = await r.json().catch(()=>[]);
+  showModal(`
+    <h3>Matching Policies</h3>
+    ${matched.length ? matched.map(p => {
+      let actions; try { actions = JSON.parse(p.actions).map(a => typeof a==='string'?a:a.type).join(', '); }
+      catch { actions = p.actions; }
+      return `<div style="padding:10px 12px;background:var(--surface);border:1px solid var(--border);border-radius:7px;margin-bottom:8px">
+        <div style="font-weight:600;font-size:13px;color:var(--text)">${esc(p.name)}</div>
+        <div style="font-size:11.5px;color:var(--accent);margin-top:4px">→ ${esc(actions)}</div>
+      </div>`;
+    }).join('') : `<p style="color:var(--text3);font-size:13px">No enabled policy currently matches this finding.</p>`}
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">Close</button></div>
+  `);
 }
 
 // ── Scan URL ──────────────────────────────────────────────────────────────────
@@ -1514,6 +1594,76 @@ async function pageActionLog(){
 // Admin-only page (also hidden from the nav for non-admins) — real
 // enforcement is server-side (@require_role("admin")), this just keeps the
 // UI from offering a control that would 403 anyway.
+// ── Compare ───────────────────────────────────────────────────────────────────
+// Portfolio view: every product side by side — risk, a real trend sparkline
+// from risk_history (not a fake decoration), findings by severity, status.
+// Sorted by risk descending by default; click a column header to re-sort.
+let _compareSort = {key: 'risk_score', dir: -1};
+
+async function pageCompare(){
+  const rows = await API('/api/products/compare').then(r=>r.json());
+  return renderCompareTable(rows);
+}
+
+function renderCompareTable(rows){
+  const sorted = [...rows].sort((a,b) => {
+    const k = _compareSort.key;
+    const av = k==='name' ? a.name.toLowerCase() : (a[k]||0);
+    const bv = k==='name' ? b.name.toLowerCase() : (b[k]||0);
+    if (av < bv) return -1 * _compareSort.dir;
+    if (av > bv) return  1 * _compareSort.dir;
+    return 0;
+  });
+  const sortIcon = (key) => _compareSort.key===key ? (_compareSort.dir===1?' ↑':' ↓') : '';
+  const th = (key, label) => `<th style="cursor:pointer;user-select:none" onclick="sortCompare('${key}')">${label}${sortIcon(key)}</th>`;
+
+  return `
+  <div class="panel">
+    <div class="panel-head">
+      <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>Portfolio Comparison</h3>
+      <span class="count-badge">${rows.length} products</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr>
+          ${th('name','Product')}${th('environment','Env')}${th('risk_score','Risk')}
+          <th>7-scan trend</th><th>Findings</th>${th('open_findings','Open')}<th>Status</th>
+        </tr></thead>
+        <tbody id="compare-tbody">
+          ${sorted.length ? sorted.map(p => `
+          <tr style="cursor:pointer" onclick="openProduct('${esc(p.product_id)}')">
+            <td>
+              <div style="font-weight:600;color:var(--text)">${esc(p.name)}</div>
+              <div class="pid">${esc(p.product_id)}</div>
+            </td>
+            <td>${envBadge(p.environment)}</td>
+            <td>${riskBar(p.risk_score)}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                ${sparklineSvg((p.history||[]).map(v=>({risk_score:v})), {width:64, height:22})}
+                <span title="${p.history_points} recorded snapshot(s)">${trendBadge(p.trend)}</span>
+              </div>
+            </td>
+            <td>
+              ${['critical','high','medium','low'].filter(s=>p.findings_by_severity[s]>0).map(s=>
+                `<span class="badge ${s}" style="margin-right:3px">${p.findings_by_severity[s]}</span>`
+              ).join('') || '<span style="color:var(--text3);font-size:11px">none</span>'}
+            </td>
+            <td style="font-variant-numeric:tabular-nums">${p.open_findings}</td>
+            <td>${statusBadge(p)}</td>
+          </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state"><p>No products to compare yet</p></div></td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+function sortCompare(key){
+  _compareSort.dir = (_compareSort.key === key) ? -_compareSort.dir : -1;
+  _compareSort.key = key;
+  renderPage('compare');
+}
+
 async function pageTeam(){
   if (!isAdmin()) {
     return `<div class="empty-state"><p>Only admins can manage team members.</p></div>`;

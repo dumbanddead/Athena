@@ -226,6 +226,23 @@ def _normalize_action(action):
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+def matching_policies(finding: dict, product: dict) -> list:
+    """Read-only: which enabled policies match this finding right now, with
+    no side effects. Powers the "why did/would this fire" view on a
+    finding's detail — real traceability instead of a black box between a
+    finding landing and an action appearing in the log."""
+    out = []
+    for policy in db.get_policies(enabled_only=True):
+        try:
+            condition = json.loads(policy["condition_json"])
+        except (json.JSONDecodeError, KeyError):
+            continue
+        if _matches(condition, finding, product):
+            out.append({"id": policy["id"], "name": policy["name"],
+                        "actions": policy["action_json"]})
+    return out
+
+
 def evaluate(finding: dict):
     """
     Evaluate all enabled policies against a finding.
@@ -389,5 +406,35 @@ def _selftest():
     print("policy_engine selftest OK")
 
 
+def _matching_policies_selftest():
+    """matching_policies() must return exactly the policies whose condition
+    matches — same logic evaluate() uses to decide what to run, but as a
+    read-only query. If these two ever disagree, the UI would tell the user
+    a policy fired when it didn't, or hide one that did."""
+    import unittest.mock as mock
+    stub_policies = [
+        {"id": 1, "name": "Critical in prod", "enabled": 1,
+         "condition_json": json.dumps({"finding.severity": "critical", "product.environment": "prod"}),
+         "action_json": json.dumps(["quarantine_product"])},
+        {"id": 2, "name": "Any secret", "enabled": 1,
+         "condition_json": json.dumps({"finding.source": "secret"}),
+         "action_json": json.dumps(["block_deploy"])},
+    ]
+    finding = {"severity": "critical", "source": "dependency", "cvss": 9.0}
+    product = {"environment": "prod", "risk_score": 10.0, "quarantined": 0}
+
+    with mock.patch("db.get_policies", return_value=stub_policies):
+        matched = matching_policies(finding, product)
+    assert [m["name"] for m in matched] == ["Critical in prod"], matched
+
+    with mock.patch("db.get_policies", return_value=stub_policies):
+        matched_dev = matching_policies({**finding, "severity": "critical"},
+                                        {**product, "environment": "dev"})
+    assert matched_dev == [], "environment mismatch must exclude the policy"
+
+    print("policy_engine matching_policies selftest OK")
+
+
 if __name__ == "__main__":
     _selftest()
+    _matching_policies_selftest()

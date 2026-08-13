@@ -38,11 +38,12 @@ jobs:
       - name: kev_sync.py — CISA KEV parsing (offline fixture, no network)
         run: python agents/kev_sync.py
 
-      - name: db.py — NULL-safe dedup, per-product directories, user accounts
+      - name: db.py — NULL-safe dedup, per-product directories, user accounts, risk history
         run: |
           python -c "import db; db._dedup_selftest()"
           python -c "import db; db._product_dir_selftest()"
           python -c "import db; db._users_selftest()"
+          python -c "import db; db._risk_history_selftest()"
 
       - name: dashboard.py — app boots in DEMO_MODE and answers /health
         env:

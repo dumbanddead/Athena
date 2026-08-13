@@ -450,6 +450,41 @@ def get_product_detail(product_id):
     })
 
 
+@app.route("/api/products/<product_id>/history")
+@api_login_required
+def get_product_history(product_id):
+    if not db.get_product(product_id):
+        return jsonify({"error": "Product not found"}), 404
+    return jsonify(db.get_risk_history(product_id))
+
+
+@app.route("/api/products/compare")
+@api_login_required
+def compare_products():
+    """One row per product with a trend delta, for the Compare page — built
+    for a side-by-side view, not for the primary Products list, which is why
+    this is a separate endpoint rather than added fields on GET /api/products:
+    that one is fetched constantly (every page load, every SSE refresh) and
+    doesn't need a history query run for every product on every call."""
+    rows = []
+    for p in db.get_all_products():
+        hist = db.get_risk_history(p["product_id"], limit=30)
+        findings = db.get_findings(product_id=p["product_id"], resolved=False)
+        by_severity = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        for f in findings:
+            by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+        trend = round(hist[-1]["risk_score"] - hist[0]["risk_score"], 1) if len(hist) >= 2 else 0.0
+        rows.append({
+            **p,
+            "open_findings": len(findings),
+            "findings_by_severity": by_severity,
+            "trend": trend,
+            "history_points": len(hist),
+            "history": [h["risk_score"] for h in hist],   # already fetched for trend — free to return
+        })
+    return jsonify(rows)
+
+
 @app.route("/api/products/<product_id>/status")
 def product_status(product_id):
     """Public endpoint agents poll before deploying."""
@@ -482,6 +517,21 @@ def get_findings():
 def resolve_finding(finding_id):
     db.resolve_finding(finding_id)
     return jsonify({"success": True})
+
+
+@app.route("/api/findings/<int:finding_id>/policies")
+@api_login_required
+def get_finding_policies(finding_id):
+    """Read-only: which enabled policies match this finding right now —
+    the "why did this trigger an action" view. No side effects; this never
+    dispatches anything, it only reports what evaluate() would do."""
+    finding = db.get_finding(finding_id)
+    if not finding:
+        return jsonify({"error": "Finding not found"}), 404
+    product = db.get_product(finding["product_id"])
+    if not product:
+        return jsonify([])
+    return jsonify(policy_engine.matching_policies(finding, product))
 
 
 @app.route("/api/findings/<int:finding_id>/triage", methods=["POST"])
