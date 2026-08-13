@@ -110,6 +110,15 @@ def init_db():
                     last_modified TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS kev_cache (
+                    cve_id            TEXT PRIMARY KEY,
+                    vulnerability_name TEXT,
+                    date_added        TEXT,
+                    due_date          TEXT,
+                    ransomware_use    TEXT,
+                    cached_at         TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS action_log (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     product_id  TEXT,
@@ -538,6 +547,37 @@ def get_cve(cve_id):
         cur.execute("SELECT * FROM cve_cache WHERE cve_id = ?", (cve_id,))
         r = cur.fetchone()
         return dict(r) if r else None
+
+
+# ── CISA KEV cache ────────────────────────────────────────────────────────────
+# Separate from cve_cache (NVD data) on purpose: NVD tells you how bad a CVE
+# theoretically is (CVSS); KEV tells you it is *confirmed being exploited
+# right now*. Different question, different source, different table.
+
+def upsert_kev(cve_id, vulnerability_name, date_added, due_date, ransomware_use):
+    with db_cursor() as cur:
+        cur.execute("""
+            INSERT INTO kev_cache (cve_id, vulnerability_name, date_added, due_date,
+                                   ransomware_use, cached_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cve_id) DO UPDATE SET
+                vulnerability_name=excluded.vulnerability_name,
+                date_added=excluded.date_added, due_date=excluded.due_date,
+                ransomware_use=excluded.ransomware_use, cached_at=excluded.cached_at
+        """, (cve_id, vulnerability_name, date_added, due_date, ransomware_use, _utcnow_iso()))
+
+
+def get_kev(cve_id):
+    with db_cursor() as cur:
+        cur.execute("SELECT * FROM kev_cache WHERE cve_id = ?", (cve_id,))
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+
+def kev_count():
+    with db_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM kev_cache")
+        return cur.fetchone()[0]
 
 
 # ── Action log ────────────────────────────────────────────────────────────────

@@ -850,11 +850,22 @@ def _run_nvd_sync(triggered_by: str):
     # unavailable here, so the username must be captured by the caller
     # (inside the request) and passed in, not read from session in this
     # function the way every other action's triggered_by is.
-    from agents import nvd_sync
+    #
+    # KEV first, NVD second: KEV is one fast request (~1600 entries, under a
+    # second); NVD is rate-limited to ~1 request/6s across 10 packages and
+    # takes minutes. Doing the fast one first means KEV-boosted risk scores
+    # are live almost immediately even while NVD is still grinding through.
+    from agents import kev_sync, nvd_sync
     _nvd_sync_state["running"] = True
     try:
-        before = db.db_cursor()
-        with before as cur:
+        kev_count = kev_sync.sync_kev()
+        if kev_count >= 0:
+            db.log_action(None, "kev_sync", f"CISA KEV sync complete: {kev_count} entries cached",
+                          triggered_by=triggered_by)
+        else:
+            db.log_action(None, "kev_sync_failed", "CISA KEV fetch failed", triggered_by=triggered_by)
+
+        with db.db_cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM cve_cache")
             start_count = cur.fetchone()[0]
         nvd_sync.sync_known_packages()
@@ -866,6 +877,7 @@ def _run_nvd_sync(triggered_by: str):
         db.log_action(None, "threat_intel_sync",
                       f"NVD sync complete: {end_count} CVEs cached ({end_count - start_count} new)",
                       triggered_by=triggered_by)
+        risk_scorer.recompute_all()   # KEV/NVD data just changed — scores may have too
     except Exception as e:
         logger.error("[threat-intel] sync failed: %s", e)
         db.log_action(None, "threat_intel_sync_failed", str(e), triggered_by=triggered_by)
@@ -891,7 +903,7 @@ def api_threat_intel_status():
     with db.db_cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM cve_cache")
         cached = cur.fetchone()[0]
-    return jsonify({**_nvd_sync_state, "cached_cves": cached})
+    return jsonify({**_nvd_sync_state, "cached_cves": cached, "cached_kev": db.kev_count()})
 
 
 # ── Demo seed ─────────────────────────────────────────────────────────────────

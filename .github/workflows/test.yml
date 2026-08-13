@@ -35,6 +35,9 @@ jobs:
       - name: policy_engine.py — condition matching, ordinal severity, webhook actions
         run: python policy_engine.py
 
+      - name: kev_sync.py — CISA KEV parsing (offline fixture, no network)
+        run: python agents/kev_sync.py
+
       - name: db.py — NULL-safe dedup, per-product directories, user accounts
         run: |
           python -c "import db; db._dedup_selftest()"

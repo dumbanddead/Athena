@@ -56,6 +56,26 @@ def _auth_contribution(findings):
     return min(score, 20.0)
 
 
+def _kev_contribution(findings):
+    """CISA's Known Exploited Vulnerabilities catalog answers a different
+    question than CVSS does: not "how bad could this be" but "is this
+    confirmed being exploited right now". A medium-CVSS CVE actively under
+    exploitation is often a more urgent finding than a high-CVSS one that
+    isn't — this is a flat bonus on top of the CVSS contribution, not a
+    replacement for it, same pattern as the secret-leak flag below.
+    Ransomware-linked KEV entries get a further bump."""
+    worst = 0.0
+    for f in findings:
+        cve_id = f.get("cve_id")
+        if not cve_id:
+            continue
+        kev = db.get_kev(cve_id)
+        if not kev:
+            continue
+        worst = max(worst, 45.0 if kev.get("ransomware_use") == "Known" else 30.0)
+    return worst
+
+
 def compute_risk(product_id: str) -> float:
     findings = db.get_findings(product_id=product_id, resolved=False)
     score = (
@@ -63,6 +83,7 @@ def compute_risk(product_id: str) -> float:
         + _sast_contribution(findings)
         + _secret_contribution(findings)
         + _auth_contribution(findings)
+        + _kev_contribution(findings)
     )
     return min(round(score, 1), 100.0)
 
@@ -77,7 +98,8 @@ def compute_breakdown(product_id: str) -> dict:
     sast   = round(_sast_contribution(findings), 1)
     secret = round(_secret_contribution(findings), 1)
     auth   = round(_auth_contribution(findings), 1)
-    total  = min(round(cvss + sast + secret + auth, 1), 100.0)
+    kev    = round(_kev_contribution(findings), 1)
+    total  = min(round(cvss + sast + secret + auth + kev, 1), 100.0)
     return {
         "total": total,
         "components": [
@@ -85,6 +107,7 @@ def compute_breakdown(product_id: str) -> dict:
             {"key": "sast",       "label": "Static findings",  "value": sast,   "cap": 25.0},
             {"key": "secret",     "label": "Secret leak",      "value": secret, "cap": 40.0},
             {"key": "auth",       "label": "Auth anomalies",   "value": auth,   "cap": 20.0},
+            {"key": "kev",        "label": "Actively exploited (CISA KEV)", "value": kev, "cap": 45.0},
         ],
     }
 
@@ -126,6 +149,25 @@ def _selftest():
     # Secret leak dominates, as intended.
     assert _secret_contribution([{"source": "secret", "severity": "critical"}]) == 40.0
     assert _secret_contribution(sast("critical", 3)) == 0.0
+
+    # KEV contribution — mocked db.get_kev so this stays offline.
+    import unittest.mock as mock
+    dep = lambda cve: [{"source": "dependency", "cve_id": cve, "cvss": 5.0, "severity": "medium"}]  # noqa: E731
+
+    with mock.patch("db.get_kev", return_value=None):
+        assert _kev_contribution(dep("CVE-NOT-EXPLOITED")) == 0.0, "no KEV match must contribute nothing"
+
+    with mock.patch("db.get_kev", return_value={"ransomware_use": "Unknown"}):
+        assert _kev_contribution(dep("CVE-2026-20349")) == 30.0
+
+    with mock.patch("db.get_kev", return_value={"ransomware_use": "Known"}):
+        assert _kev_contribution(dep("CVE-RANSOMWARE")) == 45.0, "ransomware-linked KEV must score higher"
+
+    # A finding with no cve_id must never be looked up — a lookup on None
+    # matching some cached row would be a real correctness bug.
+    with mock.patch("db.get_kev") as m:
+        _kev_contribution([{"source": "dependency", "cve_id": None, "cvss": 5.0, "severity": "low"}])
+        m.assert_not_called()
 
     print("risk_scorer selftest OK")
 
