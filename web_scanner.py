@@ -11,6 +11,7 @@ for *every* unknown path, which naively reads as "/.env is exposed!". The
 scanner fingerprints that fallback first and suppresses those false positives.
 """
 
+import ipaddress
 import re
 import socket
 import ssl
@@ -82,6 +83,14 @@ DISCLOSURE_HEADERS = ["server", "x-powered-by", "x-aspnet-version", "x-generator
 
 class ScanError(Exception):
     pass
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 # ── DNS over HTTPS ────────────────────────────────────────────────────────────
@@ -445,10 +454,16 @@ def scan(url: str) -> dict:
         })
 
     # ── DNS: email spoofing and certificate-issuance controls
-    try:
-        _check_dns(host, findings, info)
-    except Exception as e:
-        info["dns_error"] = str(e)   # never let DNS failure abort the whole scan
+    # SPF/DMARC/CAA are domain-name concepts — a bare IP has no mail domain
+    # to spoof and no cert-authority scope to restrict, so every one of
+    # these would report "absent" against any IP and add nothing but noise.
+    if _is_ip_literal(host):
+        info["dns_skipped"] = "scan target is an IP address, not a domain"
+    else:
+        try:
+            _check_dns(host, findings, info)
+        except Exception as e:
+            info["dns_error"] = str(e)   # never let DNS failure abort the whole scan
 
     return {
         "url": url, "host": host,
@@ -470,6 +485,12 @@ def _selftest():
 
     assert _normalise("example.com") == "https://example.com/"
     assert _normalise("http://a.b/x?y=1") == "http://a.b/x"
+
+    # IP literals must never reach DNS — SPF/DMARC/CAA are domain concepts.
+    assert _is_ip_literal("127.0.0.1")
+    assert _is_ip_literal("::1")
+    assert not _is_ip_literal("example.com")
+    assert not _is_ip_literal("localhost")
     for bad in ("", "ftp://x.com", "   "):
         try:
             _normalise(bad)

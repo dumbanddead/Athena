@@ -77,6 +77,42 @@ app.secret_key = CFG["secret"]
 SPA_DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 
 
+# ── Security headers ──────────────────────────────────────────────────────────
+# Athena's own scanner flags every one of these when missing — set on every
+# response so the tool that checks for this doesn't fail its own check.
+#
+# script-src/style-src need 'unsafe-inline': the dashboard and login page are
+# single inline-script files with no build step (see README — no bundler by
+# design). A strict CSP would require externalising and nonce-signing that
+# script, which is a real hardening step but a separate piece of work from
+# closing today's scan findings; noted here rather than silently assumed.
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    ),
+    "X-Frame-Options":            "DENY",
+    "X-Content-Type-Options":     "nosniff",
+    "Referrer-Policy":            "no-referrer",
+    "Permissions-Policy":         "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+@app.after_request
+def _apply_security_headers(resp):
+    for name, value in _SECURITY_HEADERS.items():
+        resp.headers.setdefault(name, value)
+    return resp
+
+
 def spa_available():
     return os.path.isfile(os.path.join(SPA_DIST, "index.html"))
 
