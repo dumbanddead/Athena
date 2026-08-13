@@ -276,6 +276,8 @@ tbody tr:hover td{background:#ffffff04}
   border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:none;
   transition:all .15s;text-decoration:none}
 .btn svg{width:13px;height:13px}
+.btn:disabled{opacity:.35;cursor:not-allowed;filter:grayscale(.4)}
+.btn:disabled:hover{background:inherit}
 .btn-primary{background:var(--accent);color:#05090F}
 .btn-primary:hover{background:#6FBFAC}
 .btn-ghost{background:transparent;color:var(--text2);border:1px solid var(--border2)}
@@ -676,6 +678,15 @@ let currentUserRole = 'viewer';
 function isAdmin(){ return currentUserRole === 'admin'; }
 function isOperatorOrAbove(){ return currentUserRole === 'admin' || currentUserRole === 'operator'; }
 
+// Disables a control and explains why, client-side, for a role that would
+// get a 403 from the server anyway — the server is the real gate (see
+// require_role() in dashboard.py), this just stops offering a button that
+// can't work instead of letting someone click it and hit an error.
+function roleAttr(minRole){
+  const ok = minRole === 'admin' ? isAdmin() : isOperatorOrAbove();
+  return ok ? '' : `disabled title="Requires ${minRole} role or higher"`;
+}
+
 async function checkAuth(){
   try {
     const r = await API('/api/auth/me');
@@ -1012,7 +1023,7 @@ async function pageOverview(){
     <div class="panel-head">
       <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Threat Intel</h3>
       <button class="btn btn-sm ${ti.running?'btn-ghost':'btn-primary'}" id="ti-sync-btn"
-        onclick="syncThreatIntel()" ${ti.running?'disabled':''}>
+        onclick="syncThreatIntel()" ${ti.running?'disabled':roleAttr('operator')}>
         ${ti.running ? 'Syncing…' : 'Sync from NVD'}
       </button>
     </div>
@@ -1039,7 +1050,7 @@ async function pageProducts(){
   const products = (await r.json()).items || [];
   return `
   <div style="display:flex;justify-content:flex-end;margin-bottom:16px">
-    <button class="btn btn-primary" onclick="showAddProduct()">
+    <button class="btn btn-primary" onclick="showAddProduct()" ${roleAttr('operator')}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       Add Product
     </button>
@@ -1067,9 +1078,9 @@ async function pageProducts(){
             <td style="white-space:nowrap">
               <button class="btn btn-xs btn-ghost" onclick="openProduct('${esc(p.product_id)}')">Dashboard</button>
               ${p.quarantined
-                ? `<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="unquarantine('${esc(p.product_id)}')">Unquarantine</button>`
-                : `<button class="btn btn-xs btn-warn" style="margin-left:4px" onclick="quarantine('${esc(p.product_id)}')">Quarantine</button>`}
-              <button class="btn btn-xs btn-danger" style="margin-left:4px" onclick="delProduct('${esc(p.product_id)}')">Delete</button>
+                ? `<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="unquarantine('${esc(p.product_id)}')" ${roleAttr('operator')}>Unquarantine</button>`
+                : `<button class="btn btn-xs btn-warn" style="margin-left:4px" onclick="quarantine('${esc(p.product_id)}')" ${roleAttr('operator')}>Quarantine</button>`}
+              <button class="btn btn-xs btn-danger" style="margin-left:4px" onclick="delProduct('${esc(p.product_id)}')" ${roleAttr('admin')}>Delete</button>
             </td>
           </tr>`).join('') : `<tr><td colspan="6"><div class="empty-state"><p>No products yet. Add one to start monitoring.</p></div></td></tr>`}
         </tbody>
@@ -1149,10 +1160,10 @@ async function pageProductDetail(pid){
     </div>
     <div class="pd-actions">
       ${p.quarantined
-        ? `<button class="btn btn-ghost" onclick="unquarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)">Unquarantine</button>`
-        : `<button class="btn btn-warn" onclick="quarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)">Quarantine</button>`}
+        ? `<button class="btn btn-ghost" onclick="unquarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)" ${roleAttr('operator')}>Unquarantine</button>`
+        : `<button class="btn btn-warn" onclick="quarantine('${esc(pid)}');setTimeout(()=>openProduct('${esc(pid)}'),400)" ${roleAttr('operator')}>Quarantine</button>`}
       <a class="btn btn-ghost" href="/api/report?product_id=${encodeURIComponent(pid)}&download=1">Download Report</a>
-      <button class="btn btn-danger" onclick="delProduct('${esc(pid)}')">Delete Product</button>
+      <button class="btn btn-danger" onclick="delProduct('${esc(pid)}')" ${roleAttr('admin')}>Delete Product</button>
     </div>
   </div>
 
@@ -1188,7 +1199,7 @@ async function pageProductDetail(pid){
               ${f.ai_summary?`<div style="font-size:10.5px;color:#B49BE8;margin-top:4px;padding:6px 8px;background:#9B7EDE12;border-radius:5px">${esc(f.ai_summary)}</div>`:''}
             </td>
             <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
-            <td><button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id});setTimeout(()=>openProduct('${esc(pid)}'),300)">Resolve</button></td>
+            <td><button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id});setTimeout(()=>openProduct('${esc(pid)}'),300)" ${roleAttr('operator')}>Resolve</button></td>
           </tr>`).join('') : `<tr><td colspan="7"><div class="empty-state"><p>No open findings for this product</p></div></td></tr>`}
         </tbody>
       </table>
@@ -1235,8 +1246,8 @@ async function pageFindings(){
             <td style="font-size:10px;color:var(--text3);font-family:ui-monospace,monospace">${f.file_path?esc(f.file_path)+(f.line_num?':'+f.line_num:''):'—'}</td>
             <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
             <td style="white-space:nowrap">
-              <button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id})">Resolve</button>
-              ${!f.ai_summary?`<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="triageFinding(${f.id})" id="ai-btn-${f.id}">AI Assess</button>`:''}
+              <button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id})" ${roleAttr('operator')}>Resolve</button>
+              ${!f.ai_summary?`<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="triageFinding(${f.id})" id="ai-btn-${f.id}" ${roleAttr('operator')}>AI Assess</button>`:''}
             </td>
           </tr>`).join('') : `<tr><td colspan="9"><div class="empty-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg><p>No open findings — all clear</p></div></td></tr>`}
         </tbody>
@@ -1281,7 +1292,7 @@ async function pageScan(){
             <option>prod</option><option>staging</option><option>dev</option>
           </select>
         </div>
-        <button class="btn btn-primary" id="scan-btn" onclick="runScan()" style="padding:10px 20px">
+        <button class="btn btn-primary" id="scan-btn" onclick="runScan()" style="padding:10px 20px" ${roleAttr('operator')}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           Run Scan
         </button>
@@ -1435,7 +1446,7 @@ async function pagePolicies(){
   const policies = await r.json() || [];
   return `
   <div style="display:flex;justify-content:flex-end;margin-bottom:16px">
-    <button class="btn btn-primary" onclick="showAddPolicy()">
+    <button class="btn btn-primary" onclick="showAddPolicy()" ${roleAttr('admin')}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       Add Policy
     </button>
@@ -1461,7 +1472,7 @@ async function pagePolicies(){
                 display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.action_json)}</code>
             </td>
             <td><span class="badge ${p.enabled?'ok':'info'}">${p.enabled?'Enabled':'Disabled'}</span></td>
-            <td><button class="btn btn-xs btn-danger" onclick="delPolicy(${p.id})">Delete</button></td>
+            <td><button class="btn btn-xs btn-danger" onclick="delPolicy(${p.id})" ${roleAttr('admin')}>Delete</button></td>
           </tr>`).join('') : `<tr><td colspan="5"><div class="empty-state"><p>No policies configured</p></div></td></tr>`}
         </tbody>
       </table>
