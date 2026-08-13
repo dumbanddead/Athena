@@ -7,7 +7,8 @@ Condition JSON shape:
     "finding.severity":  "critical",          # exact match
     "finding.source":    "secret",
     "product.environment": "prod",
-    "finding.cvss_gte":  9.0                  # numeric >=
+    "finding.cvss_gte":  9.0,                 # numeric >=
+    "finding.severity_gte": "high"            # ordinal >= (low < medium < high < critical)
   }
   All keys must match (AND logic).
 
@@ -49,6 +50,12 @@ def _triage_text(finding: dict, product: dict) -> str | None:
 
 # ── Condition evaluation ──────────────────────────────────────────────────────
 
+# Ordinal so "finding.severity_gte" can express "high or worse" as one rule
+# instead of one policy per exact severity string. "info" ranks below "low"
+# since it's Athena's placeholder for non-findings (see ingest's boot event).
+_SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
 def _matches(condition: dict, finding: dict, product: dict) -> bool:
     ctx = {
         "finding.severity":          finding.get("severity", ""),
@@ -61,7 +68,12 @@ def _matches(condition: dict, finding: dict, product: dict) -> bool:
     for key, expected in condition.items():
         if key.endswith("_gte"):
             field = key[:-4]
-            if ctx.get(field, 0) < expected:
+            if field == "finding.severity":
+                actual_rank = _SEVERITY_RANK.get(str(ctx["finding.severity"]).lower(), 0)
+                want_rank   = _SEVERITY_RANK.get(str(expected).lower(), 0)
+                if actual_rank < want_rank:
+                    return False
+            elif ctx.get(field, 0) < expected:
                 return False
         else:
             if str(ctx.get(key, "")) != str(expected):
@@ -195,28 +207,119 @@ def evaluate(finding: dict):
                     logger.error("[policy] action %s failed: %s", action_name, e)
 
 
+_DEFAULT_POLICIES = [
+    {
+        "name": "Critical CVE in production — quarantine + notify",
+        "condition": {"finding.source": "dependency", "finding.severity": "critical",
+                      "product.environment": "prod"},
+        "actions": ["quarantine_product", "slack_notify"],
+    },
+    {
+        "name": "Secret leak detected — block deploy + notify",
+        "condition": {"finding.source": "secret"},
+        "actions": ["block_deploy", "slack_notify", "open_github_issue"],
+    },
+    {
+        "name": "Critical SAST finding in production",
+        "condition": {"finding.source": "sast", "finding.severity": "critical",
+                      "product.environment": "prod"},
+        "actions": ["slack_notify", "open_github_issue"],
+    },
+    {
+        # Every external site Athena scanned this session came back missing
+        # CSP (rated "high") — that's a real, recurring gap with no policy
+        # covering it, since the two rules above only match dependency/SAST
+        # sources. severity_gte closes it without one rule per source type.
+        "name": "High-severity finding in production — notify",
+        "condition": {"finding.severity_gte": "high", "product.environment": "prod"},
+        "actions": ["slack_notify"],
+    },
+    {
+        # The demo simulator generates credential-stuffing / brute-force
+        # findings (source="auth") and, before this policy existed, nothing
+        # in the default set ever matched finding.source == "auth" — those
+        # events fired zero actions no matter how severe.
+        "name": "Auth anomaly in production — quarantine + notify",
+        "condition": {"finding.source": "auth", "product.environment": "prod"},
+        "actions": ["quarantine_product", "slack_notify"],
+    },
+    {
+        # A safety net independent of any single finding's source or
+        # severity — catches what the earlier risk-formula fix specifically
+        # made count: a product carrying enough medium/low findings to cross
+        # a dangerous cumulative score even with no single critical finding.
+        "name": "Product risk crosses critical threshold — block deploy",
+        "condition": {"product.risk_score_gte": 75, "product.environment": "prod"},
+        "actions": ["block_deploy", "slack_notify"],
+    },
+]
+
+
 def seed_default_policies():
-    """Insert sensible default policies if the table is empty."""
-    if db.get_policies(enabled_only=False):
-        return
-    defaults = [
-        {
-            "name": "Critical CVE in production — quarantine + notify",
-            "condition": {"finding.source": "dependency", "finding.severity": "critical",
-                          "product.environment": "prod"},
-            "actions": ["quarantine_product", "slack_notify"],
-        },
-        {
-            "name": "Secret leak detected — block deploy + notify",
-            "condition": {"finding.source": "secret"},
-            "actions": ["block_deploy", "slack_notify", "open_github_issue"],
-        },
-        {
-            "name": "Critical SAST finding in production",
-            "condition": {"finding.source": "sast", "finding.severity": "critical",
-                          "product.environment": "prod"},
-            "actions": ["slack_notify", "open_github_issue"],
-        },
-    ]
-    for d in defaults:
+    """Ensure the default policy set exists, by name — additive, not a
+    one-shot "table was empty" check. That distinction matters here: adding
+    a new default in code, like the three below, previously had no way to
+    reach a database that already had any policies in it (including every
+    database this project has been testing against all day)."""
+    existing_names = {p["name"] for p in db.get_policies(enabled_only=False)}
+    for d in _DEFAULT_POLICIES:
+        if d["name"] in existing_names:
+            continue
         db.add_policy(d["name"], json.dumps(d["condition"]), json.dumps(d["actions"]))
+
+
+def _selftest():
+    """Pure condition-matching checks — no DB, no network. The engine's
+    core correctness lives entirely in _matches(); this is what verifies it."""
+    prod_prod = {"environment": "prod", "risk_score": 82.0, "quarantined": 0}
+    prod_dev  = {"environment": "dev",  "risk_score": 5.0,  "quarantined": 0}
+
+    # Exact match, both directions
+    f_crit = {"severity": "critical", "source": "dependency", "cvss": 9.8}
+    assert _matches({"finding.severity": "critical"}, f_crit, prod_prod)
+    assert not _matches({"finding.severity": "high"}, f_crit, prod_prod)
+
+    # Numeric _gte on an actual number field
+    assert _matches({"finding.cvss_gte": 9.0}, f_crit, prod_prod)
+    assert not _matches({"finding.cvss_gte": 9.9}, f_crit, prod_prod)
+
+    # Ordinal severity_gte — the new part. "high" must catch high AND
+    # critical, but not medium or low; a typo'd/unknown severity ranks 0
+    # rather than raising, so it just fails to match instead of crashing.
+    f_high = {"severity": "high", "source": "sast"}
+    f_med  = {"severity": "medium", "source": "sast"}
+    assert _matches({"finding.severity_gte": "high"}, f_crit, prod_prod)
+    assert _matches({"finding.severity_gte": "high"}, f_high, prod_prod)
+    assert not _matches({"finding.severity_gte": "high"}, f_med, prod_prod)
+    assert not _matches({"finding.severity_gte": "high"},
+                        {"severity": "not-a-real-severity", "source": "sast"}, prod_prod)
+
+    # product.risk_score_gte — this is what the dashboard.py ordering fix
+    # exists to make trustworthy: the value must reflect this event's own
+    # cumulative score, not one from before it, or this assertion is a lie
+    # about what the running app actually does.
+    assert _matches({"product.risk_score_gte": 75}, f_crit, prod_prod)
+    assert not _matches({"product.risk_score_gte": 75}, f_crit, prod_dev)
+
+    # AND logic: every key must match, not just one
+    assert not _matches({"finding.severity": "critical", "product.environment": "dev"},
+                        f_crit, prod_prod)
+
+    # Every seeded default must itself be valid JSON with a matchable shape —
+    # catches a typo in _DEFAULT_POLICIES before it ships silently broken.
+    for d in _DEFAULT_POLICIES:
+        assert isinstance(d["condition"], dict) and d["condition"]
+        assert isinstance(d["actions"], list) and d["actions"]
+        assert all(a in _ACTION_MAP for a in d["actions"]), \
+            f"'{d['name']}' references an action with no handler: {d['actions']}"
+
+    # Default policy names must be unique — seed_default_policies() dedups
+    # by name, so a collision would silently drop one policy at seed time.
+    names = [d["name"] for d in _DEFAULT_POLICIES]
+    assert len(names) == len(set(names)), "duplicate default policy name"
+
+    print("policy_engine selftest OK")
+
+
+if __name__ == "__main__":
+    _selftest()

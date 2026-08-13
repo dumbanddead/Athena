@@ -634,6 +634,7 @@ def api_scan():
         )
 
     added = 0
+    score = None
     for f in result["findings"]:
         if db.finding_exists(pid, "sast", f["rule_id"], result["url"], 0):
             continue
@@ -645,14 +646,24 @@ def api_scan():
         if f.get("standard_ref"):
             db.set_standard_ref(fid, f["standard_ref"])
         added += 1
+
+        # Recompute BEFORE evaluate(), not after the whole loop — a
+        # risk_score_gte policy must see this scan's own cumulative findings,
+        # not the score from before the scan started. Skipping this (the
+        # scoring only ran once at the end) meant a threshold policy could
+        # never fire mid-scan even when this exact scan pushed it over.
+        score = risk_scorer.compute_risk(pid)
+        db.update_risk_score(pid, score)
+
         # Primary-key lookup, not a re-sorted 200-row scan per finding —
         # a 12-finding scan used to fire 12 full table queries here.
         new_finding = db.get_finding(fid)
         if new_finding:
             policy_engine.evaluate(new_finding)
 
-    score = risk_scorer.compute_risk(pid)
-    db.update_risk_score(pid, score)   # also stamps last_scan
+    if score is None:   # every finding was a dedup hit — score still needs a value
+        score = risk_scorer.compute_risk(pid)
+        db.update_risk_score(pid, score)
     _broadcast({"type": "finding", "product_id": pid, "risk_score": score})
 
     return jsonify({

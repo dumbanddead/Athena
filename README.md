@@ -458,6 +458,9 @@ python -c "import db; db._dedup_selftest()"
 
 Found a real vulnerability in Athena itself? See [SECURITY.md](SECURITY.md).
 
+For how auth, the policy engine, and the SSRF guard actually work
+mechanism-by-mechanism, see [docs/security-protocol.md](docs/security-protocol.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Use it, fork it, ship it commercially; just
