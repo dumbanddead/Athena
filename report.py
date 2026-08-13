@@ -133,13 +133,17 @@ def build_html(product_id=None) -> str:
                 ident = _esc(f["rule_id"])
             detail_html = f'<div class="detail">{_esc(f["detail"])}</div>' if f.get("detail") else ""
             fix_html    = f'<div class="fix"><strong>Fix:</strong> {_esc(rem)}</div>' if rem else ""
+            std_html    = (f'<div class="detail" style="color:#4FA894">Ref: {_esc(f["standard_ref"])}</div>'
+                          if f.get("standard_ref") else "")
+            ai_html     = (f'<div class="fix" style="border-left-color:#9B7EDE"><strong>AI triage:</strong> '
+                          f'{_esc(f["ai_summary"])}</div>' if f.get("ai_summary") else "")
             cvss_html   = f["cvss"] if f.get("cvss") else "—"
             rows.append(
                 f"<tr><td class='mono'>{_esc(f['product_id'])}</td>"
                 f"<td>{_esc(f['source'])}</td>"
                 f"<td class='num'>{cvss_html}</td>"
                 f"<td class='mono'>{ident or '—'}</td>"
-                f"<td><strong>{_esc(f['title'])}</strong>{detail_html}{fix_html}</td>"
+                f"<td><strong>{_esc(f['title'])}</strong>{detail_html}{std_html}{fix_html}{ai_html}</td>"
                 f"<td class='mono loc'>{loc or '—'}</td>"
                 f"<td class='ts'>{_fmt_ts(f.get('created_at'))}</td></tr>"
             )

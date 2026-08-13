@@ -25,12 +25,26 @@ import urllib.request
 import urllib.error
 
 import db
+import ai_triage
 
 logger = logging.getLogger(__name__)
 
 SLACK_WEBHOOK  = os.environ.get("SLACK_WEBHOOK_URL", "")
 GITHUB_TOKEN   = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO    = os.environ.get("GITHUB_REPO", "")   # "owner/repo"
+
+
+def _triage_text(finding: dict, product: dict) -> str | None:
+    """AI-generated plain-language summary, persisted to the finding row.
+
+    Best-effort only: ai_triage returns None on any failure (no key, network
+    error, bad response) and this must never block or fail the alert it's
+    attached to — a missing summary means the raw finding still goes out.
+    """
+    summary = ai_triage.summarize_finding(finding, product)
+    if summary and finding.get("id"):
+        db.set_ai_summary(finding["id"], summary)
+    return summary
 
 
 # ── Condition evaluation ──────────────────────────────────────────────────────
@@ -72,19 +86,25 @@ def _block_deploy(product_id, finding):
 
 
 def _slack_notify(product_id, finding, product):
+    ai_summary = _triage_text(finding, product)   # None if not configured/failed
+
     if not SLACK_WEBHOOK:
         logger.info("[policy] slack_notify stubbed (no SLACK_WEBHOOK_URL): %s %s",
                     product_id, finding["title"])
         db.log_action(product_id, "slack_notify_stub",
-                      f"Would notify Slack: {finding['severity']} {finding['title']}")
+                      f"Would notify Slack: {finding['severity']} {finding['title']}"
+                      + (f" — AI: {ai_summary}" if ai_summary else ""))
         return
-    payload = {
-        "text": (
-            f":rotating_light: *Athena Alert* — `{product_id}` ({product.get('environment','')})\n"
-            f"*{finding['severity'].upper()}* {finding['source']} finding: {finding['title']}\n"
-            f"Risk score: {product.get('risk_score', 0)}"
-        )
-    }
+    text = (
+        f":rotating_light: *Athena Alert* — `{product_id}` ({product.get('environment','')})\n"
+        f"*{finding['severity'].upper()}* {finding['source']} finding: {finding['title']}\n"
+        f"Risk score: {product.get('risk_score', 0)}"
+    )
+    if ai_summary:
+        # AI output is a summarization aid, not a verified fact — labelled
+        # explicitly so nobody mistakes a hallucinated detail for ground truth.
+        text += f"\n\n_AI triage:_ {ai_summary}"
+    payload = {"text": text}
     try:
         data = json.dumps(payload).encode()
         req = urllib.request.Request(SLACK_WEBHOOK, data=data,

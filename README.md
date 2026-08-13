@@ -232,6 +232,59 @@ python report.py          # writes a report and runs its self-test
 
 ---
 
+## AI triage (optional)
+
+Every finding still gets a deterministic severity from `risk_scorer.py` —
+nothing here changes that. What `ai_triage.py` adds is a plain-language
+summary layered on top, via [OpenRouter](https://openrouter.ai)'s
+OpenAI-compatible endpoint (default model: `anthropic/claude-haiku-4.5`,
+override with `OPENROUTER_MODEL`).
+
+It fires automatically when a policy's `slack_notify` action runs, and
+on-demand from the **Findings** page ("AI Assess" on any row). Stubbed like
+Slack/GitHub when `OPENROUTER_API_KEY` is unset — `summarize_finding()`
+returns `None`, nothing blocks, nothing pretends to have an answer it doesn't.
+
+**Treat the summary as an aid, not a source of truth.** It's grounded only in
+the finding fields you pass it — a CVE id, a title, a CVSS score — and it
+will confidently describe a version bump or remediation step that sounds
+right without that being verified against the actual advisory. Cross-check
+before acting on specifics.
+
+## Detection standards
+
+Findings that genuinely map to a published standard carry a `standard_ref`
+citation, sourced from the actual current lists rather than asserted from
+memory:
+
+- **CWE Top 25 (2024)** — CWE-200 (Exposure of Sensitive Information) for
+  version disclosure and exposed sensitive paths
+- **OWASP API Security Top 10 (2023)** — API8:2023 (Security Misconfiguration)
+  for the header/CORS/cookie findings; this is OWASP's own textbook example
+  of the category
+- **RFC citations** for DNS findings (SPF = RFC 7208, DMARC = RFC 7489,
+  CAA = RFC 8659) — email/PKI hygiene isn't an application weakness in either
+  list above, so it cites the mechanism's actual defining document instead
+
+Most rule IDs (soft-404, missing `security.txt`, TLS expiry) genuinely have
+no standard mapping and carry none — a citation is only attached where the
+fit is real.
+
+## Live threat intelligence
+
+`agents/nvd_sync.py` pulls CVE data from the NVD REST API (free tier, no key
+required, rate-limited to ~1 request/6s). Trigger it from the **Overview**
+page ("Sync from NVD") or `POST /api/threat-intel/sync` — it runs in a
+background thread since a full sync takes a minute or more.
+
+Once cached, dependency findings that arrive with a `cve_id` but no CVSS
+score get enriched from the cache automatically (`_process_event` in
+`dashboard.py`) — an agent that just reports "this package has CVE-x" no
+longer falls back to a generic "medium" severity regardless of how bad the
+CVE actually is.
+
+---
+
 ## Agent API
 
 Agents authenticate with HMAC-SHA256 rather than a bearer token, so a captured
@@ -295,6 +348,8 @@ Copy `.env.example` and set values, or export them directly.
 | `SLACK_WEBHOOK_URL` | optional | Enables `slack_notify` |
 | `GITHUB_TOKEN` / `GITHUB_REPO` | optional | Enables `open_github_issue` |
 | `NVD_API_KEY` | optional | Raises the NVD rate limit from 5 to 50 req/30s |
+| `OPENROUTER_API_KEY` | optional | Enables AI triage summaries — stubbed (returns `None`) when absent |
+| `OPENROUTER_MODEL` | optional | Defaults to `anthropic/claude-haiku-4.5` |
 
 Outside `DEMO_MODE`, Athena **refuses to start** if the four production
 variables are unset, rather than falling back to weak defaults.

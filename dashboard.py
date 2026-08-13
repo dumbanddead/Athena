@@ -21,6 +21,32 @@ from functools import wraps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+
+def _load_dotenv():
+    """Minimal .env loader — no python-dotenv dependency for one file read.
+    Shell-exported vars always win: this only fills in what's still unset,
+    so `$env:X="y"; python dashboard.py` still overrides .env as expected.
+
+    Must run before any project import. ai_triage.py and policy_engine.py
+    both read their API keys as module-level constants at import time — if
+    .env loads after `import policy_engine`, the key is permanently frozen
+    empty for the life of the process no matter what .env says.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key, value = key.strip(), value.strip().strip('"').strip("'")
+            os.environ.setdefault(key, value)
+
+
+_load_dotenv()
+
 import db
 import risk_scorer
 import policy_engine
@@ -346,6 +372,25 @@ def resolve_finding(finding_id):
     return jsonify({"success": True})
 
 
+@app.route("/api/findings/<int:finding_id>/triage", methods=["POST"])
+@api_login_required
+def triage_finding(finding_id):
+    """On-demand AI triage for one finding — the manual counterpart to the
+    automatic triage that runs when a policy's slack_notify action fires."""
+    import ai_triage
+    if not ai_triage.is_configured():
+        return jsonify({"error": "OPENROUTER_API_KEY is not set — AI triage is unavailable"}), 503
+    finding = db.get_finding(finding_id)
+    if not finding:
+        return jsonify({"error": "Finding not found"}), 404
+    product = db.get_product(finding["product_id"])
+    summary = ai_triage.summarize_finding(finding, product)
+    if not summary:
+        return jsonify({"error": "AI triage call failed — see server logs"}), 502
+    db.set_ai_summary(finding_id, summary)
+    return jsonify({"success": True, "ai_summary": summary})
+
+
 # ── Ingest (HMAC-authenticated agent endpoint) ────────────────────────────────
 
 @app.route("/api/ingest", methods=["POST"])
@@ -410,10 +455,22 @@ def _process_event(product_id, agent_type, body) -> int | None:
         dedup_id = body.get("cve_id") or f"{package}:{version}"
         if db.finding_exists(product_id, "dependency", dedup_id, package, 0):
             return None
+
+        cvss, sev = body.get("cvss"), severity
+        # Enrich from the cached NVD record when the submitting agent didn't
+        # compute its own CVSS — an agent that just says "cve_id: CVE-x" with
+        # no score would otherwise fall back to the generic "medium" default
+        # regardless of how severe the CVE actually is.
+        cve_id = body.get("cve_id")
+        if cve_id and not cvss:
+            cached = db.get_cve(cve_id)
+            if cached and cached.get("cvss_score"):
+                cvss, sev = cached["cvss_score"], cached["severity"]
+
         return db.add_finding(
             product_id=product_id, source="dependency",
-            severity=severity, title=title, detail=detail,
-            cvss=body.get("cvss"), cve_id=body.get("cve_id"),
+            severity=sev, title=title, detail=detail,
+            cvss=cvss, cve_id=cve_id,
             rule_id=dedup_id, file_path=package,
         )
     elif agent_type == "sast":
@@ -585,6 +642,8 @@ def api_scan():
             title=f["title"], detail=f["detail"],
             rule_id=f["rule_id"], file_path=result["url"],
         )
+        if f.get("standard_ref"):
+            db.set_standard_ref(fid, f["standard_ref"])
         added += 1
         # Primary-key lookup, not a re-sorted 200-row scan per finding —
         # a 12-finding scan used to fire 12 full table queries here.
@@ -655,6 +714,56 @@ def _ticker():
             _broadcast({"type": "stats", **stats})
         except Exception:
             pass
+
+
+# ── Threat intel (NVD) ────────────────────────────────────────────────────────
+
+_nvd_sync_state = {"running": False, "last_synced": None, "last_count": None}
+
+
+def _run_nvd_sync():
+    from agents import nvd_sync
+    _nvd_sync_state["running"] = True
+    try:
+        before = db.db_cursor()
+        with before as cur:
+            cur.execute("SELECT COUNT(*) FROM cve_cache")
+            start_count = cur.fetchone()[0]
+        nvd_sync.sync_known_packages()
+        with db.db_cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM cve_cache")
+            end_count = cur.fetchone()[0]
+        _nvd_sync_state["last_synced"] = datetime.now(timezone.utc).isoformat()
+        _nvd_sync_state["last_count"] = end_count
+        db.log_action(None, "threat_intel_sync",
+                      f"NVD sync complete: {end_count} CVEs cached ({end_count - start_count} new)",
+                      triggered_by="operator")
+    except Exception as e:
+        logger.error("[threat-intel] sync failed: %s", e)
+        db.log_action(None, "threat_intel_sync_failed", str(e), triggered_by="operator")
+    finally:
+        _nvd_sync_state["running"] = False
+
+
+@app.route("/api/threat-intel/sync", methods=["POST"])
+@api_login_required
+def api_threat_intel_sync():
+    """Kick off an NVD CVE sync in the background. This is genuinely slow —
+    NVD's free tier rate-limits to one request per ~6s, and sync_known_packages
+    covers 10 packages — so it runs off-thread and the caller polls status."""
+    if _nvd_sync_state["running"]:
+        return jsonify({"error": "A sync is already running"}), 409
+    threading.Thread(target=_run_nvd_sync, daemon=True).start()
+    return jsonify({"success": True, "status": "started"}), 202
+
+
+@app.route("/api/threat-intel/status")
+@api_login_required
+def api_threat_intel_status():
+    with db.db_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM cve_cache")
+        cached = cur.fetchone()[0]
+    return jsonify({**_nvd_sync_state, "cached_cves": cached})
 
 
 # ── Demo seed ─────────────────────────────────────────────────────────────────

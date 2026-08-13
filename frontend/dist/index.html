@@ -660,12 +660,14 @@ async function renderPage(page){
 
 // ── Overview ──────────────────────────────────────────────────────────────────
 async function pageOverview(){
-  const [sR, pR, fR] = await Promise.all([
-    API('/api/stats'), API('/api/products'), API('/api/findings?resolved=false')
+  const [sR, pR, fR, tiR] = await Promise.all([
+    API('/api/stats'), API('/api/products'), API('/api/findings?resolved=false'),
+    API('/api/threat-intel/status'),
   ]);
   const stats    = await sR.json();
   const products = (await pR.json()).items || [];
   const findings = await fR.json() || [];
+  const ti       = await tiR.json();
 
   const crit  = findings.filter(f=>f.severity==='critical').length;
   const high  = findings.filter(f=>f.severity==='high').length;
@@ -746,7 +748,31 @@ async function pageOverview(){
         </table>
       </div>
     </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Threat Intel</h3>
+      <button class="btn btn-sm ${ti.running?'btn-ghost':'btn-primary'}" id="ti-sync-btn"
+        onclick="syncThreatIntel()" ${ti.running?'disabled':''}>
+        ${ti.running ? 'Syncing…' : 'Sync from NVD'}
+      </button>
+    </div>
+    <div style="padding:16px 18px;display:flex;gap:28px;flex-wrap:wrap;font-size:12.5px">
+      <div><span style="color:var(--text3)">Cached CVEs:</span> <strong>${ti.cached_cves}</strong></div>
+      <div><span style="color:var(--text3)">Last synced:</span> ${ti.last_synced ? relTime(ti.last_synced) : 'never'}</div>
+      <div style="color:var(--text3);font-size:11.5px;flex:1;min-width:200px">
+        Pulls live CVE data from the National Vulnerability Database (free tier, rate-limited)
+        to enrich dependency findings that arrive without their own CVSS score.
+      </div>
+    </div>
   </div>`;
+}
+
+async function syncThreatIntel(){
+  const r = await POST('/api/threat-intel/sync', {});
+  if (r.ok) { toast('NVD sync started — this takes a minute or two', 'ok'); setTimeout(()=>renderPage('overview'), 2000); }
+  else { const d = await r.json(); toast(d.error || 'Sync failed to start', 'err'); }
 }
 
 // ── Products ──────────────────────────────────────────────────────────────────
@@ -823,18 +849,39 @@ async function pageFindings(){
             <td><span class="pid">${esc(f.product_id)}</span></td>
             <td style="font-variant-numeric:tabular-nums;font-size:12px;font-weight:600;color:${riskColor((f.cvss||0)*10)}">${f.cvss||'—'}</td>
             <td style="font-size:11px;font-family:ui-monospace,monospace">${f.cve_id?`<a href="https://nvd.nist.gov/vuln/detail/${esc(f.cve_id)}" target="_blank" style="color:var(--accent)">${esc(f.cve_id)}</a>`:'—'}</td>
-            <td style="max-width:220px">
+            <td style="max-width:240px">
               <div style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.title)}</div>
-              ${f.detail?`<div style="font-size:10px;color:var(--text3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px">${esc(f.detail)}</div>`:''}
+              ${f.detail?`<div style="font-size:10px;color:var(--text3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px">${esc(f.detail)}</div>`:''}
+              ${f.standard_ref?`<div style="font-size:9.5px;color:var(--accent);margin-top:2px">${esc(f.standard_ref)}</div>`:''}
+              ${f.ai_summary?`<div id="ai-sum-${f.id}" style="font-size:10.5px;color:#B49BE8;margin-top:4px;padding:6px 8px;background:#9B7EDE12;border-radius:5px;max-width:240px;white-space:normal">${esc(f.ai_summary)}</div>`:`<div id="ai-sum-${f.id}"></div>`}
             </td>
             <td style="font-size:10px;color:var(--text3);font-family:ui-monospace,monospace">${f.file_path?esc(f.file_path)+(f.line_num?':'+f.line_num:''):'—'}</td>
             <td style="color:var(--text3);white-space:nowrap;font-size:11px">${relTime(f.created_at)}</td>
-            <td><button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id})">Resolve</button></td>
+            <td style="white-space:nowrap">
+              <button class="btn btn-xs btn-ghost" onclick="resolveFinding(${f.id})">Resolve</button>
+              ${!f.ai_summary?`<button class="btn btn-xs btn-ghost" style="margin-left:4px" onclick="triageFinding(${f.id})" id="ai-btn-${f.id}">AI Assess</button>`:''}
+            </td>
           </tr>`).join('') : `<tr><td colspan="9"><div class="empty-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg><p>No open findings — all clear</p></div></td></tr>`}
         </tbody>
       </table>
     </div>
   </div>`;
+}
+
+async function triageFinding(id){
+  const btn = $('ai-btn-'+id);
+  if (btn) { btn.disabled = true; btn.textContent = 'Thinking…'; }
+  const r = await POST(`/api/findings/${id}/triage`, {});
+  const d = await r.json();
+  if (r.ok) {
+    const box = $('ai-sum-'+id);
+    if (box) box.outerHTML = `<div id="ai-sum-${id}" style="font-size:10.5px;color:#B49BE8;margin-top:4px;padding:6px 8px;background:#9B7EDE12;border-radius:5px;max-width:240px;white-space:normal">${esc(d.ai_summary)}</div>`;
+    if (btn) btn.remove();
+    toast('AI triage complete', 'ok');
+  } else {
+    toast(d.error || 'AI triage failed', 'err');
+    if (btn) { btn.disabled = false; btn.textContent = 'AI Assess'; }
+  }
 }
 
 // ── Scan URL ──────────────────────────────────────────────────────────────────

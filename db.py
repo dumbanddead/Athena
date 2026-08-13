@@ -77,6 +77,8 @@ def init_db():
                     file_path   TEXT,
                     line_num    INTEGER,
                     resolved    INTEGER DEFAULT 0,
+                    standard_ref TEXT,
+                    ai_summary  TEXT,
                     created_at  TEXT
                 );
 
@@ -119,7 +121,24 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_findings_resolved ON findings(resolved);
                 CREATE INDEX IF NOT EXISTS idx_agent_events_product ON agent_events(product_id);
             """)
+            _migrate(cur)
         _initialized = True
+
+
+def _migrate(cur):
+    """Add columns to a findings table that predates them.
+
+    CREATE TABLE IF NOT EXISTS is a no-op against an existing file — every
+    database created before standard_ref/ai_summary existed (including the
+    one this project's own testing has been writing to all day) needs these
+    added explicitly, or the first UPDATE/INSERT that touches them fails with
+    "no such column".
+    """
+    cur.execute("PRAGMA table_info(findings)")
+    existing = {row[1] for row in cur.fetchall()}
+    for col, decl in (("standard_ref", "TEXT"), ("ai_summary", "TEXT")):
+        if col not in existing:
+            cur.execute(f"ALTER TABLE findings ADD COLUMN {col} {decl}")
 
 
 # ── Products ──────────────────────────────────────────────────────────────────
@@ -221,6 +240,16 @@ def get_findings(product_id=None, source=None, severity=None, resolved=False,
 def resolve_finding(finding_id):
     with db_cursor() as cur:
         cur.execute("UPDATE findings SET resolved = 1 WHERE id = ?", (finding_id,))
+
+
+def set_ai_summary(finding_id, summary: str):
+    with db_cursor() as cur:
+        cur.execute("UPDATE findings SET ai_summary = ? WHERE id = ?", (summary, finding_id))
+
+
+def set_standard_ref(finding_id, ref: str):
+    with db_cursor() as cur:
+        cur.execute("UPDATE findings SET standard_ref = ? WHERE id = ?", (ref, finding_id))
 
 
 def finding_exists(product_id, source, rule_id, file_path, line_num):
@@ -345,6 +374,7 @@ def get_stats():
             SELECT
                 (SELECT COUNT(*) FROM products)                                   AS total_products,
                 (SELECT COUNT(*) FROM products WHERE quarantined=1)               AS quarantined,
+                (SELECT COUNT(*) FROM findings)                                   AS total_findings,
                 (SELECT COUNT(*) FROM findings WHERE resolved=0)                  AS open_findings,
                 (SELECT COUNT(*) FROM findings
                   WHERE resolved=0 AND severity='critical')                       AS critical_findings,
@@ -354,6 +384,7 @@ def get_stats():
         return {
             "total_products":    r["total_products"],
             "quarantined":       r["quarantined"],
+            "total_findings":    r["total_findings"],
             "open_findings":     r["open_findings"],
             "critical_findings": r["critical_findings"],
             "avg_risk_score":    round(r["avg_risk_score"] or 0.0, 1),

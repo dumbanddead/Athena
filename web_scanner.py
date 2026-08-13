@@ -80,6 +80,46 @@ REQUIRED_HEADERS = {
 
 DISCLOSURE_HEADERS = ["server", "x-powered-by", "x-aspnet-version", "x-generator"]
 
+# ── Standard citations ──────────────────────────────────────────────────────
+# Sourced from the actual published lists (not asserted from memory):
+#   CWE Top 25 2024  — cwe.mitre.org/top25/archive/2024/2024_top25_list.html
+#   OWASP API Top 10 — owasp.org/API-Security/editions/2023/en/0x11-t10/
+# Only mapped where the fit is real. Header/CORS/cookie misconfiguration is
+# OWASP's own textbook example of API8:2023; version/path disclosure is
+# CWE-200 by definition. DNS findings (SPF/DMARC/CAA) aren't application
+# weaknesses in either list, so they cite the actual defining RFC instead of
+# being forced into a standard that doesn't cover them.
+_EXACT_STANDARD_REFS = {
+    "HDR-CONTENT-SECURITY-P": "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-X-FRAME-OPTIONS":    "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-X-CONTENT-TYPE-OPT": "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-REFERRER-POLICY":    "CWE-200 (Exposure of Sensitive Information); OWASP API8:2023",
+    "HDR-PERMISSIONS-POLICY": "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-CROSS-ORIGIN-OPENE": "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-CROSS-ORIGIN-RESOU": "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-HSTS":     "OWASP API8:2023 (Security Misconfiguration)",
+    "HDR-HSTSCFG":  "OWASP API8:2023 (Security Misconfiguration)",
+    "CORS-WILD":    "OWASP API8:2023 (Security Misconfiguration)",
+    "COOKIE-FLAGS": "OWASP API8:2023 (Security Misconfiguration)",
+    "INFO-DISCLOSE": "CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)",
+    "NO-TLS":     "OWASP API8:2023 (Security Misconfiguration)",
+    "TLS-OLD":    "OWASP API8:2023 (Security Misconfiguration)",
+    "DNS-SPF":     "RFC 7208 (Sender Policy Framework)",
+    "DNS-SPFALL":  "RFC 7208 (Sender Policy Framework)",
+    "DNS-DMARC":     "RFC 7489 (DMARC)",
+    "DNS-DMARCNONE": "RFC 7489 (DMARC)",
+    "DNS-SPFDMARC":  "RFC 7208 + RFC 7489",
+    "DNS-CAA": "RFC 8659 (CAA Resource Record)",
+}
+
+
+def _standard_ref_for(rule_id: str):
+    if rule_id in _EXACT_STANDARD_REFS:
+        return _EXACT_STANDARD_REFS[rule_id]
+    if rule_id.startswith("EXPOSE-"):
+        return "CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)"
+    return None   # no forced citation — most rule_ids (soft-404, security.txt, TLS expiry) genuinely have none
+
 
 class ScanError(Exception):
     pass
@@ -500,6 +540,9 @@ def scan(url: str, allow_internal: bool = False) -> dict:
             _check_dns(host, findings, info)
         except Exception as e:
             info["dns_error"] = str(e)   # never let DNS failure abort the whole scan
+
+    for f in findings:
+        f["standard_ref"] = _standard_ref_for(f["rule_id"])
 
     return {
         "url": url, "host": host,
