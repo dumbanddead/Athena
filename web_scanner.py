@@ -93,6 +93,31 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+def _is_internal_target(host: str) -> bool:
+    """True if `host` — or anything it resolves to — is loopback, private,
+    link-local, or otherwise not a routable public address.
+
+    SSRF guard: /api/scan lets a logged-in user hand Athena an arbitrary URL
+    and Athena fetches it. Without this check that's a standing invitation to
+    point the server at its own cloud-metadata endpoint or an internal-only
+    service and read the response back through the scan results.
+    """
+    candidates = [host]
+    try:
+        for info in socket.getaddrinfo(host, None):
+            candidates.append(info[4][0])
+    except socket.gaierror:
+        pass   # unresolvable — not our call to make; scan() will fail on its own
+    for c in candidates:
+        try:
+            ip = ipaddress.ip_address(c)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return True
+    return False
+
+
 # ── DNS over HTTPS ────────────────────────────────────────────────────────────
 # Python's stdlib has no DNS resolver, and platform tools (nslookup/dig) differ
 # in output format. DoH over urllib keeps this dependency-free and identical
@@ -270,10 +295,21 @@ def _tls_info(host, port=443):
         return {"error": str(e)}
 
 
-def scan(url: str) -> dict:
+def scan(url: str, allow_internal: bool = False) -> dict:
     url = _normalise(url)
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname
+
+    if not allow_internal and _is_internal_target(host):
+        raise ScanError(
+            f"'{host}' resolves to a loopback/private/internal address. "
+            "Athena won't fetch it by default — that's the SSRF path where a "
+            "logged-in user points the scanner at internal infrastructure or "
+            "a cloud metadata endpoint. Pass allow_internal=True (CLI: "
+            "--allow-internal) only when you deliberately mean to scan "
+            "something on your own network, e.g. Athena's own dev server."
+        )
+
     findings = []
     info = {}
 
@@ -491,6 +527,20 @@ def _selftest():
     assert _is_ip_literal("::1")
     assert not _is_ip_literal("example.com")
     assert not _is_ip_literal("localhost")
+
+    # SSRF guard: loopback/private/link-local must all be caught by IP alone
+    # (no DNS needed for these, so this part of the check can't flake offline).
+    assert _is_internal_target("127.0.0.1")
+    assert _is_internal_target("10.0.0.5")
+    assert _is_internal_target("192.168.1.1")
+    assert _is_internal_target("169.254.169.254")   # cloud metadata endpoint
+    assert _is_internal_target("::1")
+    # scan() must refuse an internal target unless explicitly told not to
+    try:
+        scan("http://127.0.0.1:1/", allow_internal=False)
+        raise AssertionError("scan() must reject an internal target by default")
+    except ScanError as e:
+        assert "allow_internal" in str(e)
     for bad in ("", "ftp://x.com", "   "):
         try:
             _normalise(bad)
@@ -550,9 +600,17 @@ def _selftest():
 
 
 if __name__ == "__main__":
+    import argparse
     import json
     import sys
-    if len(sys.argv) < 2:
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", nargs="?", help="URL to scan; omit to run the self-test")
+    parser.add_argument("--allow-internal", action="store_true",
+                        help="Permit scanning loopback/private targets (e.g. Athena's own dev server)")
+    args = parser.parse_args()
+
+    if not args.url:
         _selftest()
         sys.exit(0)
-    print(json.dumps(scan(sys.argv[1]), indent=2))
+    print(json.dumps(scan(args.url, allow_internal=args.allow_internal), indent=2))

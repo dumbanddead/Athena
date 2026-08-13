@@ -74,6 +74,17 @@ BIND_PORT    = CFG["port"]
 app = Flask(__name__, static_folder="frontend/dist", static_url_path="/assets")
 app.secret_key = CFG["secret"]
 
+# Session cookie hardening. SECURE is off only in DEMO_MODE — that's
+# documented as localhost-only, so requiring HTTPS there would just break the
+# thing the demo is meant to make easy. Everywhere else it's non-negotiable:
+# a session cookie sent over plaintext HTTP is a session cookie an attacker
+# on the network can read.
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=not DEMO_MODE,
+)
+
 SPA_DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 
 
@@ -140,14 +151,17 @@ def api_login_required(f):
     return wrapper
 
 
-_login_attempts = defaultdict(list)
+# Keyed by (bucket, ip) so login attempts and scan requests don't share one
+# counter — a burst of legitimate scans shouldn't lock someone out of login.
+_rate_buckets = defaultdict(list)
 
-def _rate_limit(ip):
+def _rate_limit(ip, bucket="login", limit=10, window=60):
     now = time.time()
-    _login_attempts[ip] = [t for t in _login_attempts[ip] if now - t < 60]
-    if len(_login_attempts[ip]) >= 10:
+    key = (bucket, ip)
+    _rate_buckets[key] = [t for t in _rate_buckets[key] if now - t < window]
+    if len(_rate_buckets[key]) >= limit:
         return False
-    _login_attempts[ip].append(now)
+    _rate_buckets[key].append(now)
     return True
 
 
@@ -536,13 +550,21 @@ def api_report_file(name):
 def api_scan():
     """Passively scan a URL and file the findings against a product."""
     import web_scanner
+    ip = request.remote_addr or "unknown"
+    if not _rate_limit(ip, bucket="scan", limit=5, window=60):
+        return jsonify({"error": "Too many scans. Wait a minute and try again."}), 429
+
     body = request.get_json(silent=True) or {}
     url  = (body.get("url") or "").strip()
     if not url:
         return jsonify({"error": "url is required"}), 400
 
+    # Internal targets are blocked by default (SSRF guard in web_scanner.py).
+    # An operator must explicitly opt in per-request to scan something on
+    # Athena's own network — e.g. its own dev server, as we did earlier.
+    allow_internal = bool(body.get("allow_internal"))
     try:
-        result = web_scanner.scan(url)
+        result = web_scanner.scan(url, allow_internal=allow_internal)
     except web_scanner.ScanError as e:
         return jsonify({"error": str(e)}), 400
 

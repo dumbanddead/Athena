@@ -862,10 +862,15 @@ async function pageScan(){
           Run Scan
         </button>
       </div>
-      <p style="margin-top:14px;font-size:11.5px;color:var(--text3);line-height:1.6">
+      <label style="display:flex;align-items:center;gap:7px;margin-top:12px;font-size:11.5px;color:var(--text3);cursor:pointer">
+        <input type="checkbox" id="scan-allow-internal" style="accent-color:var(--accent)">
+        Target is on my own network (localhost, a private IP) — allow it
+      </label>
+      <p style="margin-top:10px;font-size:11.5px;color:var(--text3);line-height:1.6">
         Passive assessment only — response headers, TLS configuration, cookie flags, and
         well-known paths. No input fuzzing or exploitation is attempted.
         <strong style="color:var(--text2)">Only scan sites you own or are authorised to test.</strong>
+        Internal/private targets are blocked unless the box above is checked.
       </p>
     </div>
   </div>
@@ -882,7 +887,10 @@ async function runScan(){
   $('scan-result').innerHTML = `<div class="panel"><div style="padding:28px;text-align:center;color:var(--text3);font-size:12.5px">Running passive checks against ${esc(url)} — this takes up to a minute.</div></div>`;
 
   try {
-    const r = await POST('/api/scan', {url, environment: $('scan-env').value});
+    const r = await POST('/api/scan', {
+      url, environment: $('scan-env').value,
+      allow_internal: $('scan-allow-internal').checked,
+    });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Scan failed', 'err'); $('scan-result').innerHTML = `<div class="panel"><div style="padding:24px;color:var(--crit);font-size:12.5px">${esc(d.error||'Scan failed')}</div></div>`; return; }
 
